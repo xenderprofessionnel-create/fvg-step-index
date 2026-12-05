@@ -1,17 +1,17 @@
+# bot.py
 #!/usr/bin/env python3
-"""Bot Telegram : zones OB / FVG (SIBI, BISI) / IFVG / BPR sur D1, H4, H1, M30 (marchés Deriv).
+"""Bot Telegram : zones OB / FVG (SIBI, BISI) / IFVG / BPR sur D1, H4, H1 (marchés Deriv).
 
  - Le biais vient du D1 (ou de ta décision manuelle) et vaut pour toutes les timeframes.
- - Fenêtre d'analyse = 1 mois de bougies par timeframe : D1 = 30, H4 = 6 × 30 = 180, H1 = 24 × 30 = 720, M30 = 48 × 30 = 1440.
- - Une zone identifiée reste active (même touchée, réagie ou cassée) tant que tu ne l'ignores pas.
- - Alertes : nouvelle zone, retour du prix sur une zone (même bougie non clôturée), confirmation M30.
- - Alertes « attention » (un seul message groupé par passage) : le prix approche d'une zone, ou vient d'en sortir
-   sans que la bougie M30 soit clôturée. /attention on|off pour les activer ou les couper.
- - Clôtures de bougies sur les zones (toutes timeframes) : un seul message « CLÔTURES SUR ZONES » par passage.
- - /desactiver et /activer : désactivation en masse par marché, timeframe, type, état et dates.
+ - Zones : D1, H4, H1 uniquement. M30 sert exclusivement aux confirmations/clôtures.
+ - Fenêtre d'analyse = 1 mois de bougies par timeframe.
+ - Une zone identifiée reste active tant que tu ne l'ignores pas.
+ - Alertes : nouvelle zone, retour du prix sur une zone, clôture M30.
+ - /attention on|off pour les alertes d'approche/sortie.
+ - /desactiver et /activer : filtrage en masse par marché, timeframe, type, état, dates.
 
-  python bot.py          -> un passage (lancé toutes les 20 minutes)
-  python bot.py reset    -> efface la mémoire du bot
+  python bot.py          -> un passage
+  python bot.py reset    -> efface la mémoire
 """
 import calendar
 import datetime
@@ -25,9 +25,10 @@ import urllib.parse
 import urllib.request
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
-GRAN = {"D1": 86400, "H4": 14400, "H1": 3600, "M30": 1800, "M15": 900}
-TFS = ["D1", "H4", "H1", "M30"]            # timeframes où l'on cherche des zones
-CONF_TF = "M30"                     # timeframe des confirmations
+GRAN = {"D1": 86400, "H4": 14400, "H1": 3600, "M30": 1800}
+TFS = ["D1", "H4", "H1"]                     # où l'on cherche des zones
+CONF_TF = "M30"                              # timeframe des confirmations
+ALL_TFS = TFS + [CONF_TF]                    # pour clôtures et filtres
 STATE_FILE = "bot_state.json"
 CONFIG_FILE = "config.json"
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -38,7 +39,6 @@ KIND_LABEL = {("FVG", "bear"): "SIBI", ("FVG", "bull"): "BISI", ("OB", "bear"): 
 KIND_EMOJI = {"SIBI": "🔴", "BISI": "🔵", "OB": "🟣", "IFVG": "🔁", "BPR": "⚖️"}
 DIR_WORDS = {"HAUSSIER": "bull", "HAUSSIERE": "bull", "ACHAT": "bull", "BAISSIER": "bear",
              "BAISSIERE": "bear", "VENTE": "bear", "AUTO": "auto"}
-
 
 # ───────────────────────── Outils ─────────────────────────
 def fmt_p(x):
@@ -56,13 +56,16 @@ def ddmm(epoch):
     return f"{t.tm_mday:02d}/{t.tm_mon:02d}"
 
 
+def dt_full(epoch):
+    """Date et heure locales : '04/12 14:00'."""
+    return f"{ddmm(epoch)} {hhmm(epoch)}"
+
+
 def strip_acc(s):
     return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
 
 
 def window_candles(tf, cfg):
-    """Bougies d'un mois pour une timeframe : bougies par jour × jours de la fenêtre.
-    D1 = 30 · H4 = 6 × 30 = 180 · H1 = 24 × 30 = 720 · M30 = 48 × 30 = 1440."""
     return (86400 // GRAN[tf]) * cfg["window_days"]
 
 
@@ -157,7 +160,7 @@ class Telegram:
         for i, p in enumerate(parts):
             f = {"chat_id": CHAT_ID, "text": p.rstrip()}
             if silent:
-                f["disable_notification"] = "true"      # message sans son ni vibration
+                f["disable_notification"] = "true"
             if buttons and i == len(parts) - 1:
                 f["reply_markup"] = json.dumps({"inline_keyboard": buttons})
             self.api("sendMessage", f)
@@ -217,7 +220,6 @@ def swings(cs, n=2):
 
 
 def auto_direction(cs):
-    """Direction D1 : (bear|bull, 'structure'|'faible')."""
     H, L = swings(cs)
     close = cs[-1]["c"]
     if L and close < min(L):
@@ -244,7 +246,6 @@ def fvgs(cs, kind):
 
 
 def state_from(cs, fm, k, bot, top):
-    """État d'une zone (orientation baissière) depuis la bougie k : fraîche / touchée / cassée."""
     st = "fraîche"
     for j in range(k + 1, len(cs)):
         if cs[j]["c"] > top:
@@ -262,16 +263,13 @@ def to_real(bot, top, d):
 
 # ───────────────────────── Découverte des zones ─────────────────────────
 def discover(cs, fm, tf, cfg, now, since=None):
-    """cs = bougies clôturées en orientation baissière. Retourne des zones candidates.
-    Fenêtre = 1 mois de bougies de la timeframe. L'état d'une zone (fraîche / touchée / cassée) n'est qu'une
-    information : il ne décide pas si elle est suivie. On garde les plus proches du prix (config « nearest »)."""
     if len(cs) < 20:
         return []
     price = (fm or cs[-1])["c"]
     min_gap = cfg["gap_atr"] * atr(cs)
-    first = len(cs) - window_candles(tf, cfg)     # 1re bougie de la fenêtre : 1 mois de bougies de cette timeframe
+    first = len(cs) - window_candles(tf, cfg)
 
-    def near(lo, hi):                             # distance du prix à la zone (0 si le prix est dedans)
+    def near(lo, hi):
         return 0.0 if lo <= price <= hi else min(abs(lo - price), abs(hi - price))
 
     cands = []
@@ -314,7 +312,6 @@ def discover(cs, fm, tf, cfg, now, since=None):
                 continue
             bpr.append(dict(kind="BPR", bot=lo, top=hi, t=cs[j]["t"], ti=cs[j]["t"]))
     cands += sorted(bpr, key=lambda z: near(z["bot"], z["top"]))[:2]
-    # zones touchées pour la 1re fois depuis le dernier passage, même si elles n'étaient pas suivies
     if since is not None:
         for f in bears:
             i = f["i"]
@@ -337,8 +334,7 @@ def discover(cs, fm, tf, cfg, now, since=None):
 
 def refresh(z, closed, fm):
     """Recalcule l'état d'une zone enregistrée : état, 0.50 du Fibonacci, bougie en cours.
-    Une zone ne disparaît jamais d'elle-même. Si sa bougie de formation est sortie des bougies lues,
-    on met quand même à jour son état avec ce qu'on voit, sans jamais le faire régresser."""
+    L'état est MONOTONE : il ne régresse jamais (fraîche -> touchée -> cassée)."""
     cs = closed if z["dir"] == "bear" else mirror(closed)
     f = fm if (fm is None or z["dir"] == "bear") else mirror([fm])[0]
     k = next((j for j in range(len(cs)) if cs[j]["t"] == z["ti"]), None)
@@ -353,7 +349,9 @@ def refresh(z, closed, fm):
                 z["fib_touched"] = any(c["h"] >= mid for c in cs) or bool(f and f["h"] >= mid)
         return
     bot, top = to_real(z["bot"], z["top"], z["dir"])
-    z["state"] = state_from(cs, f, k, bot, top)
+    new = state_from(cs, f, k, bot, top)
+    if RANK[new] > RANK.get(z.get("state"), 0):
+        z["state"] = new
     if "start" in z:
         start = z["start"] if z["dir"] == "bear" else -z["start"]
         end = min(c["l"] for c in cs[k:])
@@ -373,7 +371,6 @@ def zkey(z):
 
 
 def premium(z):
-    """fav = zone du bon côté du 0.50 (premium pour une vente, discount pour un achat) ; cheval ; defav ; None."""
     f = z.get("fib50")
     if f is None:
         return None
@@ -389,18 +386,6 @@ def prem_tag(z):
     return "◐ à cheval sur le 0.50" if p == "cheval" else ""
 
 
-def prem_text(z):
-    p, f = premium(z), z.get("fib50")
-    if p is None:
-        return "0.50 : non applicable à ce type de zone."
-    word, sign = ("PREMIUM", "≥") if z["dir"] == "bear" else ("DISCOUNT", "≤")
-    if p == "fav":
-        return f"💎 ZONE EN {word} (zone {sign} 0.50 = {fmt_p(f)})"
-    if p == "cheval":
-        return f"◐ Zone à cheval sur le 0.50 ({fmt_p(f)})"
-    return f"Zone pas en {word.lower()} (0.50 = {fmt_p(f)})"
-
-
 # ───────────────────────── Passage d'analyse ─────────────────────────
 def direction_of(cfg, st, sym, dm):
     man = st["manual"].get(sym)
@@ -411,7 +396,7 @@ def direction_of(cfg, st, sym, dm):
 
 
 def live(st, z):
-    return not z.get("ignored")          # une zone reste active jusqu'à ce que tu l'ignores
+    return not z.get("ignored")
 
 
 def reaction_of(cl, bot, top, touch_t):
@@ -426,7 +411,6 @@ def reaction_of(cl, bot, top, touch_t):
 
 
 def contact_update(z, m30, since):
-    """Suit le contact du prix avec la zone en M30. Retourne le début de la bougie M30 d'une NOUVELLE entrée, ou None."""
     cl, fm = m30
     inside, entered = z.get("inside", False), None
     for c in cl + ([fm] if fm else []):
@@ -452,18 +436,15 @@ def register_entry(cfg, z, entered_t, data, now, touches):
 
 
 def analyse(cfg, st, data, now):
-    """Met à jour les zones. Retourne (nouvelles zones, retours du prix, réactions M30)."""
     new_ids, touches, reacts = [], [], []
     since = st["last_run"] or (now - 3600)
-    # 1) direction de chaque marché (D1 ou décision manuelle)
     for m in cfg["markets"]:
         sym, dm = m["symbol"], data.get(m["symbol"], {})
-        if not all(tf in dm for tf in TFS):
+        if not all(tf in dm for tf in ALL_TFS):
             st["bias"][sym] = {"dir": None, "src": "données indisponibles"}
             continue
         d, src = direction_of(cfg, st, sym, dm)
         st["bias"][sym] = {"dir": d, "src": src}
-    # 2) zones suivies : état informatif + chaque nouvelle entrée du prix dans la zone
     for zid, z in st["zones"].items():
         dm = data.get(z["sym"], {}).get(z["tf"])
         if dm:
@@ -474,7 +455,6 @@ def analyse(cfg, st, data, now):
         entered = contact_update(z, m30, since)
         if entered is not None:
             register_entry(cfg, z, entered, data, now, touches)
-    # 3) découverte de nouvelles zones dans le sens du biais
     index = {zkey(z): zid for zid, z in st["zones"].items()}
     for m in cfg["markets"]:
         sym = m["symbol"]
@@ -497,17 +477,16 @@ def analyse(cfg, st, data, now):
                 rec.update(id=st["next_id"], seen=now, ignored=False)
                 refresh(rec, closed, fm)
                 retro = rec.pop("retro", False)
-                st["zones"][str(rec["id"])] = rec        # toute zone identifiée est suivie, quel que soit son état
+                st["zones"][str(rec["id"])] = rec
                 index[key] = str(rec["id"])
                 st["next_id"] += 1
                 m30 = data.get(sym, {}).get(CONF_TF)
                 entered = contact_update(rec, m30, since) if m30 else None
-                if retro or entered is not None:         # le prix vient de toucher la zone : alerte « retour sur zone »
+                if retro or entered is not None:
                     register_entry(cfg, rec, entered if entered is not None else (now // GRAN[CONF_TF]) * GRAN[CONF_TF],
                                    data, now, touches)
                 else:
                     new_ids.append(str(rec["id"]))
-    # 4) réactions M30 : première clôture M30 en dehors d'une zone qui vient d'être visitée
     for zid, z in st["zones"].items():
         if not z.get("watch"):
             continue
@@ -525,7 +504,7 @@ def analyse(cfg, st, data, now):
 def active(st, sym=None, tf=None):
     out = [z for z in st["zones"].values() if live(st, z)
            and (sym is None or z["sym"] == sym) and (tf is None or z["tf"] == tf)]
-    out.sort(key=lambda z: (z["sym"], TFS.index(z["tf"]), z["id"]))
+    out.sort(key=lambda z: (z["sym"], ALL_TFS.index(z["tf"]), z["id"]))
     return out
 
 
@@ -559,11 +538,15 @@ def state_tag(z):
 def zone_line(z):
     s = f'{KIND_EMOJI[label(z)]} {label(z)} {z["tf"]} #{z["id"]} : {fmt_p(z["bot"])}–{fmt_p(z["top"])}'
     if "fib50" in z:
-        s += f' · 0.50 = {fmt_p(z["fib50"])} ' + ("✓" if z.get("fib_touched") else "○")
+        s += f' · 0.50={fmt_p(z["fib50"])}' + ("✓" if z.get("fib_touched") else "○")
     if z["kind"] == "OB":
-        s += " · dans le FVG" if z.get("in_fvg") else " · hors FVG"
+        s += " · dans FVG" if z.get("in_fvg") else " · hors FVG"
     t = prem_tag(z)
-    return s + (f" · {t}" if t else "") + conf_tag(z) + f" · du {ddmm(z['t'])} · {state_tag(z)}"
+    if t:
+        s += f" · {t}"
+    s += conf_tag(z)
+    s += f' · formée {dt_full(z["t"])} · {state_tag(z)}'
+    return s
 
 
 def by_market(cfg, st, zs, head=""):
@@ -571,7 +554,9 @@ def by_market(cfg, st, zs, head=""):
     for z in zs:
         if z["sym"] != cur:
             cur = z["sym"]
-            out.append(f'\n{head}{nm[cur]} — {dir_text(st["bias"][cur]["dir"])}')
+            if out:
+                out.append("")
+            out.append(f'{head}{nm[cur]} — {dir_text(st["bias"][cur]["dir"])}')
         out.append(zone_line(z))
     return "\n".join(out).strip()
 
@@ -584,41 +569,20 @@ def buttons_for(zs, per=3, limit=15):
 def touch_msg(cfg, z, tc_text=""):
     nm = names(cfg)[z["sym"]]
     v = z.get("visits", 1)
-    en_cours = (f"Contact pendant la bougie {z['tf']} EN COURS (pas encore clôturée)" if z.get("touch_forming")
-                else f"Contact pendant une bougie {z['tf']} déjà clôturée")
-    hist = ("1re visite de la zone" if v <= 1 else f"visite n°{v} de la zone")
+    when = "en cours" if z.get("touch_forming") else "clôturée"
+    hist = "1re visite" if v <= 1 else f"visite n°{v}"
     if z.get("state") == "cassée":
-        hist += " · ⚠️ déjà traversée par une clôture"
-    return (f"🎯 RETOUR SUR ZONE — {nm}\n{zone_line(z)}\n{prem_text(z)}\n"
-            f"{en_cours}, vers {hhmm(z['touch_t'])} · {hist}. Biais du marché : {dir_text(st_dir(z))}.")
+        hist += " · ⚠️ déjà cassée"
+    return (f"🎯 RETOUR SUR ZONE — {nm}\n{zone_line(z)}\n"
+            f"Contact {z['tf']} {when}, vers {hhmm(z['touch_t'])} · {hist}")
 
 
-def st_dir(z):
-    return z["dir"]
-
-
-def reaction_msg(cfg, z, candle, side):
-    nm = names(cfg)[z["sym"]]
-    where = "AU-DESSUS" if side == "haut" else "EN DESSOUS"
-    with_bias = (side == "bas") == (z["dir"] == "bear")
-    p = premium(z)
-    word = "premium" if z["dir"] == "bear" else "discount"
-    msg = (f"✅ CLÔTURE M30 HORS DE LA ZONE — {nm}\n{zone_line(z)}\n"
-           f"La bougie M30 de {hhmm(candle['t'])} a clôturé {where} de la zone (close {fmt_p(candle['c'])}) "
-           f"{'— dans le sens du biais ✔' if with_bias else '— contre le biais ⚠️ (zone peut-être cassée)'}.\n"
-           f"Zone touchée avant la clôture : oui (vers {hhmm(z['touch_t'])}).")
-    if p:
-        msg += (f"\nZone en {word} : " + ("oui 💎" if p == "fav" else "à cheval sur le 0.50" if p == "cheval" else "non")
-                + f" · 0.50 ({fmt_p(z['fib50'])}) déjà touché : {'oui' if z.get('fib_touched') else 'non'}")
-    return msg
-
-
-# ───────────────────────── Alertes « attention » : approche et sortie ─────────────────────────
-PRE_DEFAULTS = {"approach_atr": 1.0,           # « sur le point de toucher » = à moins de 1 × ATR(M30) de la zone
-                "prealert_cooldown_min": 180,   # une même zone n'est pas annoncée deux fois en moins de 3 h
-                "prealert_gap_min": 30,         # au plus un message d'approche toutes les 30 min
-                "prealert_max_lines": 8,        # lignes max par message ; le reste est annoncé ensuite
-                "prealert_silent": False}       # True = message sans son ni vibration
+# ───────────────────────── Alertes « attention » ─────────────────────────
+PRE_DEFAULTS = {"approach_atr": 1.0,
+                "prealert_cooldown_min": 180,
+                "prealert_gap_min": 30,
+                "prealert_max_lines": 8,
+                "prealert_silent": False}
 
 
 def pre(cfg, key):
@@ -626,11 +590,6 @@ def pre(cfg, key):
 
 
 def proximity(cfg, st, data, now):
-    """Suit la position du prix (M30) par rapport à chaque zone active.
-    Retourne (approches, sorties) : des candidats à une alerte, sans rien consommer.
-     - approche : le prix est à moins de « approach_atr » × ATR(M30) de la zone sans l'avoir touchée. Une seule alerte :
-       la zone n'est réarmée que lorsque le prix s'éloigne à plus du double de cette distance (ou après un contact).
-     - sortie : le prix était dans la zone au passage précédent, il en est sorti et la bougie M30 n'est pas clôturée."""
     approaches, exits = [], []
     for z in st["zones"].values():
         if z.get("ignored"):
@@ -646,9 +605,9 @@ def proximity(cfg, st, data, now):
         d = {"above": price - z["top"], "below": z["bot"] - price}.get(pos, 0.0)
         prev, z["pos"] = z.get("pos"), pos
         if "pre_armed" not in z:
-            z["pre_armed"] = d > thr          # zone nouvelle (ou ancienne mémoire) : on s'initialise sans alerter
+            z["pre_armed"] = d > thr
         elif pos == "in" or z.get("inside"):
-            z["pre_armed"] = False            # contact : c'est l'alerte « retour sur zone » qui prend le relais
+            z["pre_armed"] = False
         elif d > 2 * thr:
             z["pre_armed"] = True
         elif z["pre_armed"] and d <= thr:
@@ -666,8 +625,6 @@ def pre_line(z):
 
 
 def prealert_digest(cfg, st, approaches, exits, now):
-    """UN seul message par passage, jamais un message par zone. Une zone n'est « consommée » que lorsqu'elle est
-    annoncée : ce qui est retenu (écart minimal entre deux messages, plafond de lignes) reste candidat ensuite."""
     if not st.get("prealerts", True):
         return None
     gap_ok = now - st.get("last_prealert", 0) >= pre(cfg, "prealert_gap_min") * 60
@@ -696,17 +653,17 @@ def prealert_digest(cfg, st, approaches, exits, now):
     def ex_line(a):
         z = a["z"]
         with_bias = (a["pos"] == "below") == (z["dir"] == "bear")
-        return (f'{pre_line(z)} · sorti {"par le bas" if a["pos"] == "below" else "par le haut"} '
-                + ("(sens du biais ✔)" if with_bias else "(contre le biais ⚠️)")
+        return (f'{pre_line(z)} · sorti {"bas" if a["pos"] == "below" else "haut"} '
+                + ("biais ✔" if with_bias else "contre biais ⚠️")
                 + f' · clôture M30 à {hhmm(a["close_t"])} (~{a["mins"]} min)')
 
     if ap_show:
-        section("⚠️ ATTENTION ! ATTENTION ! Le prix est sur le point de toucher une zone", ap_show, ap_line)
+        section("⚠️ Le prix s'approche de zones", ap_show, ap_line)
     if ex_show:
-        section("↗️ SORTIE EN COURS — le prix est sorti d'une zone, la bougie M30 n'est pas encore clôturée", ex_show, ex_line)
+        section("↗️ Sortie en cours (bougie M30 non clôturée)", ex_show, ex_line)
     left = (len(ap) - len(ap_show)) + (len(ex) - len(ex_show))
     if left:
-        parts.append(f"… et {left} autre(s) zone(s), annoncée(s) ensuite (voir /zones)")
+        parts.append(f"… +{left} zone(s) (voir /zones)")
     for a in ap_show:
         a["z"]["pre_armed"], a["z"]["pre_t"] = False, now
     if ap_show:
@@ -722,7 +679,6 @@ def conf_tag(z):
 
 
 def tag_confluence(st):
-    """Pour chaque zone : les AUTRES timeframes où une zone de même sens (même marché) la recouvre = elles s'emboîtent."""
     groups = {}
     for z in st["zones"].values():
         z["conf"] = []
@@ -735,15 +691,12 @@ def tag_confluence(st):
 
 
 def candle_closes(cfg, st, data, since, now):
-    """Bougies terminées depuis le dernier passage, pour chaque zone active, sur la timeframe de la zone et les
-    timeframes inférieures. On signale un CHANGEMENT (pas chaque bougie) : clôture au-dessus / en dessous / à l'intérieur
-    de la zone, ou mèche qui dépasse la zone avec une clôture de l'autre côté. Retourne {id: [(tf, cls, wick)]}."""
     ev = {}
     for zid, z in st["zones"].items():
         if z.get("ignored"):
             continue
         last = z.setdefault("cl", {})
-        for tf in TFS:
+        for tf in ALL_TFS:
             g, cd = GRAN[tf], data.get(z["sym"], {}).get(tf)
             if g > GRAN[z["tf"]] or not cd:
                 continue
@@ -764,34 +717,35 @@ def candle_closes(cfg, st, data, since, now):
     return ev
 
 
-CLS_TXT = {"above": "au-dessus de la zone", "below": "en dessous de la zone", "in": "à l'intérieur de la zone"}
-WICK_TXT = {"up": "mèche au-dessus de la zone", "down": "mèche sous la zone"}
+CLS_TXT = {"above": "au-dessus", "below": "en dessous", "in": "à l'intérieur"}
+WICK_TXT = {"up": "mèche au-dessus", "down": "mèche sous la zone"}
 
 
 def close_digest(cfg, st, ev, now):
-    """UN seul message pour toutes les clôtures du passage, regroupées par marché puis par zone."""
     items = [(st["zones"][zid], e) for zid, e in ev.items() if zid in st["zones"]]
     if not items:
         return None
     room, nm, cur = cfg.get("close_max_lines", 12), names(cfg), None
-    out = ["🕯️ CLÔTURES SUR ZONES — bougies terminées"]
-    items.sort(key=lambda it: (it[0]["sym"], TFS.index(it[0]["tf"]), it[0]["id"]))
+    out = ["🕯️ CLÔTURES SUR ZONES"]
+    items.sort(key=lambda it: (it[0]["sym"], ALL_TFS.index(it[0]["tf"]), it[0]["id"]))
     for z, e in items[:room]:
         if z["sym"] != cur:
             cur = z["sym"]
-            out.append(f"\n{nm[cur]}")
+            if len(out) > 1:
+                out.append("")
+            out.append(nm[cur])
         parts = []
-        last_ev = {tf: (tf, cls, wick) for tf, cls, wick in e}      # un seul événement par timeframe : le plus récent
-        for tf, cls, wick in sorted(last_ev.values(), key=lambda x: TFS.index(x[0])):
-            s = f"{tf} : " + (f"{WICK_TXT[wick]}, puis clôture " if wick else "clôture ") + CLS_TXT[cls]
+        last_ev = {tf: (tf, cls, wick) for tf, cls, wick in e}
+        for tf, cls, wick in sorted(last_ev.values(), key=lambda x: ALL_TFS.index(x[0])):
+            s = f"{tf} : " + (f"{WICK_TXT[wick]}, clôture " if wick else "clôture ") + CLS_TXT[cls]
             if cls != "in":
                 s += " ✔" if (cls == "below") == (z["dir"] == "bear") else " ⚠️"
             parts.append(s)
         n = max(len({tf for tf, c2, _ in e if c2 == cls}) for _, cls, _ in e)
-        out.append("• " + pre_line(z) + "\n   " + " · ".join(parts) + (f"\n   ✅ {n} timeframes concordantes" if n >= 2 else ""))
+        out.append("• " + pre_line(z) + "\n   " + " · ".join(parts) + (f"\n   ✅ {n} TF concordantes" if n >= 2 else ""))
     if len(items) > room:
-        out.append(f"\n… et {len(items) - room} autre(s) zone(s) (voir /zones)")
-    out.append("\n✔ = dans le sens du biais · ⚠️ = contre le biais")
+        out.append(f"\n… +{len(items) - room} zone(s) (voir /zones)")
+    out.append("\n✔ = sens du biais · ⚠️ = contre le biais")
     return dict(text="\n".join(out), silent=False)
 
 
@@ -803,7 +757,7 @@ STATE_WORDS = {"TOUCHE": TOUCHED, "TOUCHEE": TOUCHED, "TOUCHES": TOUCHED, "TOUCH
 FILLER = {"DEJA", "TOUT", "TOUS", "TOUTES", "LES", "LE", "LA", "ZONE", "ZONES", "DE", "DES", "D", "L", "SUR", "POUR", "ET",
           "OU", "ENCORE", "EXISTANT", "EXISTANTS", "ACTUELLEMENT", "MARCHE", "MARCHES", "TIMEFRAME", "TIMEFRAMES",
           "TYPE", "TYPES", "EN", "DANS", "SEULEMENT", "UNIQUEMENT"}
-DATE_RE = __import__("re").compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
+DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
 
 
 def local_day_start(y, m, d):
@@ -811,9 +765,6 @@ def local_day_start(y, m, d):
 
 
 def parse_filter(cfg, text, now):
-    """Comprend une consigne libre : marchés, timeframes, types (FVG/SIBI/BISI, IFVG, BPR, OB), état (touchées, cassées,
-    fraîches/saines) et dates (« du 27/11 à aujourd'hui », « du début au 30/11 », « jusqu'au 30/11 », « 27/11 »).
-    Un critère absent = pas de restriction."""
     toks = [t for t in re.split(r"[\s,;]+", text.replace("’", "'")) if t]
     f = dict(markets=[], tfs=[], kinds=[], states=None, rng=None, bad=[])
     items, marker, i = [], None, 0
@@ -822,7 +773,7 @@ def parse_filter(cfg, text, now):
         raw = toks[i]
         u = strip_acc(raw).upper().replace("'", "")
         dm = DATE_RE.match(u)
-        if u in TFS:
+        if u in ALL_TFS:
             f["tfs"].append(u)
         elif u in KIND_WORDS:
             f["kinds"].append(KIND_WORDS[u])
@@ -896,14 +847,13 @@ def criteria_text(cfg, f):
          "timeframes : " + (", ".join(f["tfs"]) if f["tfs"] else "toutes"),
          "types : " + (", ".join(dict.fromkeys(f["kinds"])) if f["kinds"] else "tous")]
     if f["states"]:
-        s.append("état : " + ("touchées (touchées + cassées)" if f["states"] == TOUCHED else "/".join(f["states"])))
+        s.append("état : " + ("touchées+cassées" if f["states"] == TOUCHED else "/".join(f["states"])))
     if f["rng"]:
         s.append("formées " + ("depuis le début" if f["rng"][0] <= 0 else "du " + ddmm(f["rng"][0])) + " au " + ddmm(f["rng"][1]))
     return " · ".join(s)
 
 
 def bulk_command(cfg, st, text, now, disable):
-    """/desactiver (ou /activer) en masse. Seuls les critères donnés restreignent : ceux qu'on ne cite pas ne changent rien."""
     f = parse_filter(cfg, text, now)
     verb = "/desactiver" if disable else "/activer"
     if f["bad"]:
@@ -916,25 +866,22 @@ def bulk_command(cfg, st, text, now, disable):
         z["ignored"] = disable
     head = f"🚫 {len(hit)} zone(s) désactivée(s)" if disable else f"✅ {len(hit)} zone(s) réactivée(s)"
     ids = ", ".join(f'#{z["id"]}' for z in hit[:30]) + (" …" if len(hit) > 30 else "")
-    return (f"{head}\nCritères compris — {criteria_text(cfg, f)}\n" + (ids if hit else "Aucune zone ne correspond.")
-            + ("\nPour les remettre : /activer avec les mêmes critères." if disable and hit else ""))
+    return (f"{head}\nCritères — {criteria_text(cfg, f)}\n" + (ids if hit else "Aucune zone ne correspond.")
+            + ("\nPour remettre : /activer avec les mêmes critères." if disable and hit else ""))
 
 
 HELP = ("🤖 Commandes\n"
         "• Nom d'un marché (XAUUSD, V25, V75 1s…) → ses zones actives\n"
-        "• XAUUSD haussier / XAUUSD baissier / XAUUSD auto → changer le biais d'un marché "
-        "(ou /biais XAUUSD haussier)\n"
+        "• XAUUSD haussier / baissier / auto → changer le biais\n"
         "• /zones → toutes les zones actives · /liste XAUUSD → un marché\n"
-        "• /ignorer 12 14 → abandonner des zones (elles restent actives, même touchées ou cassées, tant que tu ne les ignores pas)\n"
-        "• /ignorer vieux 14 · /ignorer XAUUSD H1 · /ignorer XAUUSD baissier (zones d'un sens)\n"
+        "• /ignorer 12 14 → abandonner des zones (elles restent actives tant qu'elles ne sont pas ignorées)\n"
+        "• /ignorer vieux 14 · /ignorer XAUUSD H1 · /ignorer XAUUSD baissier\n"
         "• /garder 12 ou /garder tout · /ignorees → zones ignorées\n"
         "• /etat → biais de chaque marché\n"
-        "• /attention on|off → alertes « le prix approche » et « sorti, bougie pas clôturée » (1 seul message groupé)\n"
-        "• /desactiver XAUUSD H1 IFVG BPR → désactive en masse : marché(s), timeframe(s), types (FVG, IFVG, BPR, OB), "
-        "état (touchées, saines), dates (du 27/11 à aujourd'hui · du début au 30/11). Critère absent = tout. "
-        "/activer = l'inverse\n"
-        "• /diag V50 H1 → explique pourquoi une zone est suivie ou non\n"
-        "Le bot lit tes messages à chaque passage (toutes les quelques minutes).")
+        "• /attention on|off → alertes approche/sortie\n"
+        "• /desactiver XAUUSD H1 IFVG BPR → désactive en masse (marchés, TFs, types, états, dates)\n"
+        "• /activer = l'inverse · /diag V50 H1 → explique le suivi d'une zone\n"
+        "Analyse zones : D1/H4/H1 · Clôtures : D1/H4/H1/M30")
 
 
 # ───────────────────────── Commandes ─────────────────────────
@@ -953,7 +900,7 @@ def parse_args(cfg, text):
         u = strip_acc(tk).upper()
         if re.fullmatch(r"#?\d+", u) and not rest:
             ids.append(int(u.lstrip("#")))
-        elif u in TFS:
+        elif u in ALL_TFS:
             tfs.append(u)
         elif u in ("TOUT", "VIEUX", "VIEUSES", "ANCIENNES") or u in DIR_WORDS:
             words.append(u)
@@ -981,9 +928,9 @@ def set_bias(cfg, st, market, value):
         return f"✅ {nm} : retour au biais automatique (D1)."
     st["manual"][sym] = value
     old = "baissier" if value == "bull" else "haussier"
-    return (f"✅ {nm} : biais {dir_text(value)} (manuel). Je cherche maintenant des zones "
-            f"{'de vente' if value == 'bear' else 'd’achat'} sur D1, H4 et H1. "
-            f"Les zones déjà repérées restent actives : /ignorer {nm} {old} pour abandonner celles de l'ancien sens.")
+    return (f"✅ {nm} : biais {dir_text(value)} (manuel). Zones "
+            f"{'de vente' if value == 'bear' else 'd’achat'} sur D1, H4, H1. "
+            f"/ignorer {nm} {old} pour abandonner celles de l'ancien sens.")
 
 
 def apply_ignore(cfg, st, text, now):
@@ -1018,12 +965,12 @@ def handle(tg, cfg, st, text, now, data=None):
             a = strip_acc(arg.strip().lower())
             if a in ("on", "oui", "activer", "activees"):
                 st["prealerts"] = True
-                tg.send("🔔 Alertes « le prix approche » et « sorti, bougie pas clôturée » : activées.")
+                tg.send("🔔 Alertes approche/sortie : activées.")
             elif a in ("off", "non", "stop", "couper", "coupees"):
                 st["prealerts"] = False
-                tg.send("🔕 Alertes « le prix approche » et « sorti, bougie pas clôturée » : coupées. /attention on pour les remettre.")
+                tg.send("🔕 Alertes approche/sortie : coupées. /attention on pour les remettre.")
             else:
-                tg.send("Alertes d'approche et de sortie : " + ("activées" if st.get("prealerts", True) else "coupées")
+                tg.send("Alertes : " + ("activées" if st.get("prealerts", True) else "coupées")
                         + ". Envoie /attention on ou /attention off.")
         elif cmd in ("/desactiver", "/desactive"):
             tg.send(bulk_command(cfg, st, arg, now, True))
@@ -1041,7 +988,7 @@ def handle(tg, cfg, st, text, now, data=None):
         elif cmd == "/ignorer":
             done = apply_ignore(cfg, st, arg, now)
             tg.send(("🚫 Ignorées : " + ", ".join(f'#{z["id"]}' for z in done[:40]) + (f" … ({len(done)})" if len(done) > 40 else ""))
-                    if done else "Aucune zone trouvée à ignorer. Exemple : /ignorer 12 14 ou /ignorer vieux 14")
+                    if done else "Aucune zone trouvée. Exemple : /ignorer 12 14 ou /ignorer vieux 14")
         elif cmd == "/garder":
             ids = parse_args(cfg, arg)[0]
             if not ids and "tout" not in arg.lower():
@@ -1092,8 +1039,8 @@ def diag(cfg, st, data, market, tf, now):
     first = len(cs) - wc
     found = fvgs(cs, "bear")
     name = "SIBI" if d == "bear" else "BISI"
-    lines = [f"🔍 {nm} {tf} — biais {dir_text(d)} · {len(closed)} bougies lues · fenêtre : {wc} bougies "
-             f"({cfg['window_days']} jours) · {name} plus petits que {fmt_p(min_gap)} ignorés"]
+    lines = [f"🔍 {nm} {tf} — biais {dir_text(d)} · {len(closed)} bougies · fenêtre {wc} bougies "
+             f"({cfg['window_days']}j) · {name} < {fmt_p(min_gap)} ignorés"]
     for fv in reversed(found[-14:]):
         i = fv["i"]
         bot, top = to_real(fv["bot"], fv["top"], d)
@@ -1104,11 +1051,11 @@ def diag(cfg, st, data, market, tf, now):
         if fv["top"] - fv["bot"] < min_gap:
             why = "❌ trop petit"
         elif i < first:
-            why = f"❌ hors fenêtre (plus de {wc} bougies {tf})"
+            why = f"❌ hors fenêtre (>{wc} bougies)"
         elif z:
             why = f"✅ suivi #{z['id']}" + (" (ignoré)" if z.get("ignored") else "")
         else:
-            why = f"⏳ pas parmi les {cfg['nearest']} plus proches du prix (suivi dès qu'il en fait partie ou si le prix le touche)"
+            why = f"⏳ pas parmi les {cfg['nearest']} plus proches (suivi si prix le touche)"
         lines.append(f"• {ddmm(cs[i]['t'])} {hhmm(cs[i]['t'])} · {fmt_p(bot)}–{fmt_p(top)} · il y a {age} bougies · {stt} · {why}")
     return "\n".join(lines) if found else lines[0] + "\nAucun FVG trouvé."
 
@@ -1153,9 +1100,8 @@ def process_updates(tg, cfg, st, ups, now, data=None):
 
 # ───────────────────────── Programme principal ─────────────────────────
 def flush(tg, st):
-    """Envoie les alertes en attente ; un message n'est retiré de la file qu'une fois bien envoyé."""
     while st["outbox"]:
-        item = st["outbox"][0]               # texte seul, ou {"text": ..., "silent": bool} pour les alertes « attention »
+        item = st["outbox"][0]
         if isinstance(item, dict):
             tg.send(item["text"], silent=item.get("silent", False))
         else:
@@ -1175,19 +1121,18 @@ def run(mode="", deriv=None, tg=None, now=None):
     now = now or int(time.time())
     tg = tg or Telegram()
     try:
-        flush(tg, st)                      # alertes restées en attente lors d'un passage précédent
+        flush(tg, st)
     except Exception as e:
         print("Envoi en attente impossible :", e)
     deriv = deriv or Deriv()
     data = {}
     for m in cfg["markets"]:
-        for tf in dict.fromkeys(TFS + [CONF_TF]):
+        for tf in ALL_TFS:
             try:
                 cs = deriv.candles(m["symbol"], tf, window_candles(tf, cfg) + 20)
                 data.setdefault(m["symbol"], {})[tf] = split(cs, GRAN[tf], now)
             except Exception as e:
                 print(f'Données indisponibles {m["symbol"]} {tf} : {e}')
-    # changements de biais demandés : appliqués AVANT l'analyse
     ups = tg.updates(st["tg_offset"])
     rest = []
     for u in ups:
@@ -1200,16 +1145,16 @@ def run(mode="", deriv=None, tg=None, now=None):
             rest.append(u)
     new_ids, touches, reacts = analyse(cfg, st, data, now)
     process_updates(tg, cfg, st, rest, now, data)
-    approaches, exits = proximity(cfg, st, data, now)      # après /ignorer : une zone ignorée n'alerte plus
-    tag_confluence(st)                                       # zones qui s'emboîtent sur plusieurs timeframes
+    approaches, exits = proximity(cfg, st, data, now)
+    tag_confluence(st)
     closes = candle_closes(cfg, st, data, st["last_run"] or (now - 3600), now)
     out = st["outbox"]
     if not st["initialized"]:
         zs = active(st)
-        msg = "📊 État actuel des marchés (zones sur D1, H4, H1, M30)\n\n"
+        msg = "📊 État actuel des marchés (zones D1, H4, H1)\n\n"
         msg += "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
-        msg += "\n\n" + (by_market(cfg, st, zs) if zs else "Aucune zone active pour le moment.")
-        msg += "\n\nEnvoie le nom d'un marché (ex. XAUUSD) pour revoir ses zones, ou « XAUUSD haussier » pour changer son biais. /aide"
+        msg += "\n\n" + (by_market(cfg, st, zs) if zs else "Aucune zone active.")
+        msg += "\n\nNom d'un marché (ex. XAUUSD) pour ses zones, ou « XAUUSD haussier » pour changer le biais. /aide"
         out.append(msg)
         st["initialized"] = True
     else:
@@ -1220,20 +1165,16 @@ def run(mode="", deriv=None, tg=None, now=None):
             z = st["zones"].get(zid)
             if z and live(st, z):
                 out.append(touch_msg(cfg, z))
-        for zid, c, side in reacts:
-            z = st["zones"][zid]
-            if live(st, z):
-                pass            # annoncé dans le message groupé « CLÔTURES SUR ZONES »
-        msg = close_digest(cfg, st, closes, now)                  # clôtures de bougies : un seul message groupé
+        msg = close_digest(cfg, st, closes, now)
         if msg:
             out.append(msg)
-        msg = prealert_digest(cfg, st, approaches, exits, now)    # alertes « attention » : un seul message groupé
+        msg = prealert_digest(cfg, st, approaches, exits, now)
         if msg:
             out.append(msg)
     st["last_run"] = now
-    save_state(st)                         # d'abord la mémoire (zones + alertes à envoyer)...
+    save_state(st)
     try:
-        flush(tg, st)                      # ...ensuite l'envoi : rien n'est perdu ni envoyé deux fois
+        flush(tg, st)
     except Exception as e:
         print("Envoi impossible, réessai au prochain passage :", e)
     return st
