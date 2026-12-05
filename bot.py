@@ -7,6 +7,7 @@
  - Fenêtre d'analyse = 1 mois de bougies par timeframe.
  - Une zone identifiée reste active tant que tu ne l'ignores pas.
  - /desactiver et /activer créent des règles persistantes qui s'appliquent aux futures zones.
+ - Comprend le langage naturel : "ne prête plus attention aux IFVG", "XAUUSD désactivé IFVG en H1 H2"...
  - Alertes : nouvelle zone, retour du prix sur une zone, clôture M30.
  - /attention on|off pour les alertes d'approche/sortie.
 
@@ -770,7 +771,10 @@ STATE_WORDS = {"TOUCHE": TOUCHED, "TOUCHEE": TOUCHED, "TOUCHES": TOUCHED, "TOUCH
                "FRAICHE": ("fraîche",), "FRAICHES": ("fraîche",), "SAINE": ("fraîche",), "SAINES": ("fraîche",)}
 FILLER = {"DEJA", "TOUT", "TOUS", "TOUTES", "LES", "LE", "LA", "ZONE", "ZONES", "DE", "DES", "D", "L", "SUR", "POUR", "ET",
           "OU", "ENCORE", "EXISTANT", "EXISTANTS", "ACTUELLEMENT", "MARCHE", "MARCHES", "TIMEFRAME", "TIMEFRAMES",
-          "TYPE", "TYPES", "EN", "DANS", "SEULEMENT", "UNIQUEMENT"}
+          "TYPE", "TYPES", "EN", "DANS", "SEULEMENT", "UNIQUEMENT",
+          "NE", "PRETE", "PRETES", "PLUS", "ATTENTION", "A", "AU", "AUX", 
+          "DESACTIVE", "DESACTIVER", "DESACTIVÉ", "ACTIVE", "ACTIVER", "REACTIVE", "REACTIVER", 
+          "IGNORE", "IGNORER", "MAIS", "PAS"}
 DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
 
 
@@ -786,6 +790,11 @@ def parse_filter(cfg, text, now):
     while i < len(toks):
         raw = toks[i]
         u = strip_acc(raw).upper().replace("'", "")
+        
+        # 🟢 Correction automatique de H2 en H4
+        if u == "H2":
+            u = "H4"
+            
         dm = DATE_RE.match(u)
         if u in ALL_TFS:
             f["tfs"].append(u)
@@ -912,7 +921,7 @@ HELP = ("🤖 Commandes\n"
         "• /garder 12 ou /garder tout · /ignorees → zones ignorées\n"
         "• /etat → biais de chaque marché\n"
         "• /attention on|off → alertes approche/sortie\n"
-        "• /desactiver XAUUSD H1 IFVG BPR → désactive et enregistre une règle permanente (marchés, TFs, types, états, dates)\n"
+        "• /desactiver XAUUSD H1 IFVG BPR → désactive et enregistre une règle permanente\n"
         "• /activer = l'inverse · /regles → affiche l'historique de tes ordres\n"
         "• /diag V50 H1 → explique le suivi d'une zone\n"
         "Analyse zones : D1/H4/H1 · Clôtures : D1/H4/H1/M30")
@@ -1058,6 +1067,23 @@ def handle(tg, cfg, st, text, now, data=None):
         else:
             tg.send("Commande inconnue. /aide")
         return
+
+    # 🟢 DÉTECTION DU LANGAGE NATUREL POUR DÉSACTIVER/ACTIVER
+    disable_pattern = re.compile(r"(?i)\b(ne prête plus attention aux?|ne prete plus attention aux?|désactive|desactive|désactivé|desactive|ignore|ignorer)\b")
+    enable_pattern = re.compile(r"(?i)\b(active|activer|réactive|reactive|prête attention aux?|prete attention aux?)\b")
+    
+    m_dis = disable_pattern.search(t)
+    m_en = enable_pattern.search(t)
+    
+    if m_dis and not m_en:
+        cleaned = disable_pattern.sub("", t).strip()
+        tg.send(bulk_command(cfg, st, cleaned, now, True))
+        return
+    if m_en and not m_dis:
+        cleaned = enable_pattern.sub("", t).strip()
+        tg.send(bulk_command(cfg, st, cleaned, now, False))
+        return
+
     words = t.split(None, 1)
     first = strip_acc(words[0].lower()) if words else ""
     if first in ("desactive", "desactiver", "activer", "active", "reactiver", "reactive"):
