@@ -91,6 +91,12 @@ def load_state():
                  ("bias", {}), ("manual", {}), ("last_run", None), ("outbox", []),
                  ("prealerts", True), ("last_prealert", 0)):
         st.setdefault(k, v)
+    
+    # 🟢 CORRECTION ICI : Purge des zones obsolètes (ex: M15 de l'ancienne version)
+    for zid in list(st["zones"].keys()):
+        if st["zones"][zid].get("tf") not in GRAN:
+            del st["zones"][zid]
+            
     return st
 
 
