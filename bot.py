@@ -6,9 +6,9 @@
  - Zones : D1, H4, H1 uniquement. M30 sert exclusivement aux confirmations/clôtures.
  - Fenêtre d'analyse = 1 mois de bougies par timeframe.
  - Une zone identifiée reste active tant que tu ne l'ignores pas.
+ - /desactiver et /activer créent des règles persistantes qui s'appliquent aux futures zones.
  - Alertes : nouvelle zone, retour du prix sur une zone, clôture M30.
  - /attention on|off pour les alertes d'approche/sortie.
- - /desactiver et /activer : filtrage en masse par marché, timeframe, type, état, dates.
 
   python bot.py          -> un passage
   python bot.py reset    -> efface la mémoire
@@ -89,12 +89,12 @@ def load_state():
         st = {}
     for k, v in (("next_id", 1), ("zones", {}), ("tg_offset", 0), ("initialized", False),
                  ("bias", {}), ("manual", {}), ("last_run", None), ("outbox", []),
-                 ("prealerts", True), ("last_prealert", 0)):
+                 ("prealerts", True), ("last_prealert", 0), ("rules", [])):
         st.setdefault(k, v)
     
-    # 🟢 CORRECTION ICI : Purge des zones obsolètes (ex: M15 de l'ancienne version)
+    # 🟢 PURGE : Supprime toutes les zones dont la timeframe n'est pas dans TFS (ex: M30, M15)
     for zid in list(st["zones"].keys()):
-        if st["zones"][zid].get("tf") not in GRAN:
+        if st["zones"][zid].get("tf") not in TFS:
             del st["zones"][zid]
             
     return st
@@ -480,19 +480,25 @@ def analyse(cfg, st, data, now):
                 key = zkey(rec)
                 if key in index:
                     continue
-                rec.update(id=st["next_id"], seen=now, ignored=False)
+                
+                # 🟢 APPLICATION DES RÈGLES PERSISTANTES À LA NOUVELLE ZONE
+                rec.update(id=st["next_id"], seen=now)
+                rec["ignored"] = apply_rules_to_zone(rec, st["rules"])
+                
                 refresh(rec, closed, fm)
                 retro = rec.pop("retro", False)
                 st["zones"][str(rec["id"])] = rec
                 index[key] = str(rec["id"])
                 st["next_id"] += 1
-                m30 = data.get(sym, {}).get(CONF_TF)
-                entered = contact_update(rec, m30, since) if m30 else None
-                if retro or entered is not None:
-                    register_entry(cfg, rec, entered if entered is not None else (now // GRAN[CONF_TF]) * GRAN[CONF_TF],
-                                   data, now, touches)
-                else:
-                    new_ids.append(str(rec["id"]))
+                
+                if not rec["ignored"]:
+                    m30 = data.get(sym, {}).get(CONF_TF)
+                    entered = contact_update(rec, m30, since) if m30 else None
+                    if retro or entered is not None:
+                        register_entry(cfg, rec, entered if entered is not None else (now // GRAN[CONF_TF]) * GRAN[CONF_TF],
+                                       data, now, touches)
+                    else:
+                        new_ids.append(str(rec["id"]))
     for zid, z in st["zones"].items():
         if not z.get("watch"):
             continue
@@ -562,6 +568,7 @@ def by_market(cfg, st, zs, head=""):
             cur = z["sym"]
             if out:
                 out.append("")
+                out.append("")  # Espace supplémentaire entre les marchés
             out.append(f'{head}{nm[cur]} — {dir_text(st["bias"][cur]["dir"])}')
         out.append(zone_line(z))
     return "\n".join(out).strip()
@@ -679,7 +686,7 @@ def prealert_digest(cfg, st, approaches, exits, now):
     return dict(text="\n\n".join(parts), silent=bool(pre(cfg, "prealert_silent")))
 
 
-# ───────────────────────── Confluence, clôtures, désactivation en masse ─────────────────────────
+# ───────────────────────── Confluence, clôtures, règles ─────────────────────────
 def conf_tag(z):
     return f" · 🔗 aussi en {'+'.join(z['conf'])}" if z.get("conf") else ""
 
@@ -739,6 +746,7 @@ def close_digest(cfg, st, ev, now):
             cur = z["sym"]
             if len(out) > 1:
                 out.append("")
+                out.append("")  # Espace supplémentaire entre les marchés
             out.append(nm[cur])
         parts = []
         last_ev = {tf: (tf, cls, wick) for tf, cls, wick in e}
@@ -847,6 +855,15 @@ def zone_matches(z, f):
             and (not f["rng"] or f["rng"][0] <= z["t"] <= f["rng"][1]))
 
 
+def apply_rules_to_zone(z, rules):
+    """Parcourt le registre des règles. La dernière règle qui correspond à la zone gagne."""
+    ignored = False
+    for r in rules:
+        if zone_matches(z, r["filter"]):
+            ignored = (r["action"] == "ignore")
+    return ignored
+
+
 def criteria_text(cfg, f):
     nm = names(cfg)
     s = ["marchés : " + (", ".join(nm[x] for x in f["markets"]) if f["markets"] else "tous"),
@@ -867,26 +884,37 @@ def bulk_command(cfg, st, text, now, disable):
     if not (f["markets"] or f["tfs"] or f["kinds"] or f["states"] or f["rng"]):
         return (f"Précise au moins un critère. Exemples :\n{verb} XAUUSD H1 IFVG BPR\n{verb} XAUUSD V50 touchées\n"
                 f"{verb} XAUUSD du début au 30/11 IFVG OB\n{verb} V50 du 27/11 à aujourd'hui")
-    hit = [z for z in st["zones"].values() if bool(z.get("ignored")) != disable and zone_matches(z, f)]
-    for z in hit:
-        z["ignored"] = disable
+    
+    # 1. Enregistrer la règle
+    action = "ignore" if disable else "keep"
+    st["rules"].append({"time": now, "action": action, "filter": f, "text": text})
+    
+    # 2. Appliquer le registre complet à toutes les zones existantes
+    hit = []
+    for z in st["zones"].values():
+        old_ign = z.get("ignored", False)
+        new_ign = apply_rules_to_zone(z, st["rules"])
+        z["ignored"] = new_ign
+        if new_ign != old_ign and new_ign == disable:
+            hit.append(z)
+            
     head = f"🚫 {len(hit)} zone(s) désactivée(s)" if disable else f"✅ {len(hit)} zone(s) réactivée(s)"
     ids = ", ".join(f'#{z["id"]}' for z in hit[:30]) + (" …" if len(hit) > 30 else "")
-    return (f"{head}\nCritères — {criteria_text(cfg, f)}\n" + (ids if hit else "Aucune zone ne correspond.")
-            + ("\nPour remettre : /activer avec les mêmes critères." if disable and hit else ""))
+    return (f"{head}\nRègle enregistrée — {criteria_text(cfg, f)}\n" + (ids if hit else "Aucune zone actuellement en mémoire ne correspond.")
+            + "\nCette règle s'appliquera aussi aux futures zones. /regles pour voir l'historique.")
 
 
 HELP = ("🤖 Commandes\n"
         "• Nom d'un marché (XAUUSD, V25, V75 1s…) → ses zones actives\n"
         "• XAUUSD haussier / baissier / auto → changer le biais\n"
         "• /zones → toutes les zones actives · /liste XAUUSD → un marché\n"
-        "• /ignorer 12 14 → abandonner des zones (elles restent actives tant qu'elles ne sont pas ignorées)\n"
-        "• /ignorer vieux 14 · /ignorer XAUUSD H1 · /ignorer XAUUSD baissier\n"
+        "• /ignorer 12 14 → abandonner des zones spécifiques\n"
         "• /garder 12 ou /garder tout · /ignorees → zones ignorées\n"
         "• /etat → biais de chaque marché\n"
         "• /attention on|off → alertes approche/sortie\n"
-        "• /desactiver XAUUSD H1 IFVG BPR → désactive en masse (marchés, TFs, types, états, dates)\n"
-        "• /activer = l'inverse · /diag V50 H1 → explique le suivi d'une zone\n"
+        "• /desactiver XAUUSD H1 IFVG BPR → désactive et enregistre une règle permanente (marchés, TFs, types, états, dates)\n"
+        "• /activer = l'inverse · /regles → affiche l'historique de tes ordres\n"
+        "• /diag V50 H1 → explique le suivi d'une zone\n"
         "Analyse zones : D1/H4/H1 · Clôtures : D1/H4/H1/M30")
 
 
@@ -963,6 +991,17 @@ def handle(tg, cfg, st, text, now, data=None):
         cmd = strip_acc(cmd.lower()).split("@")[0]
         if cmd in ("/start", "/aide", "/help"):
             tg.send(HELP)
+        elif cmd == "/regles":
+            if not st["rules"]:
+                tg.send("Aucune règle enregistrée.")
+            else:
+                msg = "📜 Historique des règles (de la plus ancienne à la plus récente)\n"
+                for r in st["rules"]:
+                    dt = dt_full(r["time"])
+                    act = "🚫 Désactiver" if r["action"] == "ignore" else "✅ Activer"
+                    msg += f"• {dt} : {act} — {r['text']}\n"
+                msg += "\nLa règle la plus récente gagne en cas de conflit."
+                tg.send(msg)
         elif cmd == "/etat":
             nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
             tg.send("📍 Biais par marché\n" + "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"]) +
