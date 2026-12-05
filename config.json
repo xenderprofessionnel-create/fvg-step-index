@@ -109,21 +109,12 @@
   ],
   "count": 200,
   "min_candles": 60,
-  "counts": {
-    "D1": 200,
-    "H4": 300,
-    "H1": 400,
-    "M30": 150
-  },
   "bias_candles": {
     "D1": 30,
     "H4": 60
   },
   "gap_atr": 0.2,
-  "nearest": 3,
-  "max_age": {
-    "D1": 60,
-    "H4": 90,
-    "H1": 120
-  }
+  "nearest": 5,
+  "window_days": 30,
+  "revisit_cooldown_min": 60
 }
