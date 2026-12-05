@@ -1,0 +1,22 @@
+{
+  "markets": [
+    {"name": "XAUUSD (or)",          "symbol": "frxXAUUSD", "short": "XAUUSD",  "aliases": ["XAUUSD", "XAU", "GOLD", "OR"]},
+    {"name": "EURUSD",               "symbol": "frxEURUSD", "short": "EURUSD",  "aliases": ["EURUSD", "EUR"]},
+    {"name": "Volatility 10 Index",  "symbol": "R_10",      "short": "V10",     "aliases": ["V10", "VOL10", "VOLATILITY10"]},
+    {"name": "Volatility 25 Index",  "symbol": "R_25",      "short": "V25",     "aliases": ["V25", "VOL25", "VOLATILITY25"]},
+    {"name": "Volatility 50 Index",  "symbol": "R_50",      "short": "V50",     "aliases": ["V50", "VOL50", "VOLATILITY50"]},
+    {"name": "Volatility 75 Index",  "symbol": "R_75",      "short": "V75",     "aliases": ["V75", "VOL75", "VOLATILITY75"]},
+    {"name": "Volatility 100 Index", "symbol": "R_100",     "short": "V100",    "aliases": ["V100", "VOL100", "VOLATILITY100"]},
+    {"name": "Volatility 75 (1s) Index", "symbol": "1HZ75V", "short": "V75(1s)", "aliases": ["V751S", "VOL751S", "VOLATILITY751S"]},
+    {"name": "Volatility 30 (1s) Index", "symbol": "1HZ30V", "short": "V30(1s)", "aliases": ["V301S", "VOL301S", "VOLATILITY301S"]},
+    {"name": "Volatility 10 (1s) Index", "symbol": "1HZ10V", "short": "V10(1s)", "aliases": ["V101S", "VOL101S", "VOLATILITY101S"]}
+  ],
+  "timeframes": ["D1", "H4", "H1"],
+  "count": 200,
+  "min_candles": 60,
+  "counts": {"D1": 200, "H4": 300, "H1": 400},
+  "bias_candles": {"D1": 30, "H4": 60},
+  "gap_atr": 0.2,
+  "nearest": 3,
+  "max_age": {"D1": 60, "H4": 90, "H1": 120}
+}
