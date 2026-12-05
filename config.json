@@ -116,5 +116,11 @@
   "gap_atr": 0.2,
   "nearest": 5,
   "window_days": 30,
-  "revisit_cooldown_min": 60
+  "revisit_cooldown_min": 60,
+  "approach_atr": 1.0,
+  "prealert_cooldown_min": 180,
+  "prealert_gap_min": 30,
+  "prealert_max_lines": 8,
+  "prealert_silent": false,
+  "close_max_lines": 12
 }
