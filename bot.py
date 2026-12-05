@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Bot Telegram : zones OB / FVG (SIBI, BISI) / IFVG / BPR sur D1, H4, H1, M30, M15 (marchés Deriv).
+"""Bot Telegram : zones OB / FVG (SIBI, BISI) / IFVG / BPR sur D1, H4, H1, M30 (marchés Deriv).
 
  - Le biais vient du D1 (ou de ta décision manuelle) et vaut pour toutes les timeframes.
- - Fenêtre d'analyse = 1 mois de bougies par timeframe : D1 = 30, H4 = 6 × 30 = 180, H1 = 24 × 30 = 720, M30 = 48 × 30 = 1440, M15 = 96 × 30 = 2880.
+ - Fenêtre d'analyse = 1 mois de bougies par timeframe : D1 = 30, H4 = 6 × 30 = 180, H1 = 24 × 30 = 720, M30 = 48 × 30 = 1440.
  - Une zone identifiée reste active (même touchée, réagie ou cassée) tant que tu ne l'ignores pas.
  - Alertes : nouvelle zone, retour du prix sur une zone (même bougie non clôturée), confirmation M30.
  - Alertes « attention » (un seul message groupé par passage) : le prix approche d'une zone, ou vient d'en sortir
@@ -26,7 +26,7 @@ import urllib.request
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 GRAN = {"D1": 86400, "H4": 14400, "H1": 3600, "M30": 1800, "M15": 900}
-TFS = ["D1", "H4", "H1", "M30", "M15"]            # timeframes où l'on cherche des zones
+TFS = ["D1", "H4", "H1", "M30"]            # timeframes où l'on cherche des zones
 CONF_TF = "M30"                     # timeframe des confirmations
 STATE_FILE = "bot_state.json"
 CONFIG_FILE = "config.json"
@@ -1206,7 +1206,7 @@ def run(mode="", deriv=None, tg=None, now=None):
     out = st["outbox"]
     if not st["initialized"]:
         zs = active(st)
-        msg = "📊 État actuel des marchés (zones sur D1, H4, H1, M30, M15)\n\n"
+        msg = "📊 État actuel des marchés (zones sur D1, H4, H1, M30)\n\n"
         msg += "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
         msg += "\n\n" + (by_market(cfg, st, zs) if zs else "Aucune zone active pour le moment.")
         msg += "\n\nEnvoie le nom d'un marché (ex. XAUUSD) pour revoir ses zones, ou « XAUUSD haussier » pour changer son biais. /aide"
