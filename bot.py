@@ -482,11 +482,11 @@ def analyse(cfg, st, data, now):
                 if key in index:
                     continue
                 
-                # 🟢 APPLICATION DES RÈGLES PERSISTANTES À LA NOUVELLE ZONE
+                # 🟢 CORRECTION ICI : Calcul de l'état AVANT d'appliquer les règles
                 rec.update(id=st["next_id"], seen=now)
+                refresh(rec, closed, fm) 
                 rec["ignored"] = apply_rules_to_zone(rec, st["rules"])
                 
-                refresh(rec, closed, fm)
                 retro = rec.pop("retro", False)
                 st["zones"][str(rec["id"])] = rec
                 index[key] = str(rec["id"])
