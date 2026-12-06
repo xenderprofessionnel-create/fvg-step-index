@@ -277,7 +277,7 @@ def direction_of(cfg, st, sym, dm):
     return auto_direction(dm["D1"][0][-cfg["bias_candles"]["D1"]:])
 
 def live(st, z):
-    # 🟢 CORRECTION : On ignore les zones mortes ET les zones cassées
+    # 🟢 CORRECTION : Une zone touchée reste "live" (affichable) tant qu'elle n'est ni morte ni ignorée.
     return not z.get("ignored") and z.get("state") not in ("morte", "cassée")
 
 def contact_update(z, m30, since):
@@ -369,8 +369,8 @@ def analyse(cfg, st, data, now):
                 index[key] = str(rec["id"])
                 st["next_id"] += 1
                 
-                # 🟢 CORRECTION : On n'ajoute aux nouvelles zones QUE si c'est frais
-                if not rec["ignored"] and rec.get("state") == "fraîche":
+                # 🟢 On ajoute aux nouvelles zones si c'est frais ou touché
+                if not rec["ignored"] and rec.get("state") in ("fraîche", "touchée"):
                     prox_tf = conf_tfs(tf)[-1]
                     m30 = data.get(sym, {}).get(prox_tf)
                     if m30:
@@ -634,9 +634,8 @@ def handle(tg, cfg, st, text, now, data=None):
         if cmd in ("/start", "/aide", "/help"): tg.send(HELP)
         elif cmd == "/vider_regles":
             st["rules"] = []
-            for z in st["zones"].values():
-                z["ignored"] = False # On retire toutes les règles d'ignorance
-            tg.send("🧹 Toutes les règles ont été effacées. Les zones ignorées par le passé sont réactivées (sauf si elles sont mortes ou cassées).")
+            for z in st["zones"].values(): z["ignored"] = False 
+            tg.send("🧹 Toutes les règles ont été effacées. Les zones ignorées par le passé sont réactivées.")
         elif cmd == "/regles":
             if not st["rules"]: tg.send("Aucune règle enregistrée.")
             else:
@@ -785,17 +784,20 @@ def run(mode="", deriv=None, tg=None, now=None):
     approaches = proximity(cfg, st, data, now)
     out = st["outbox"]
     
-    # DÉMARRAGE À FROID
+    # DÉMARRAGE À FROID : On garde les zones fraîches ET les zones des dernières 48h (même touchées)
     if not st["initialized"]:
+        recent_threshold = now - 2 * 86400 
         for z in st["zones"].values():
-            if z.get("state") != "fraîche":
+            if z.get("state") == "fraîche" or (z["t"] >= recent_threshold and z.get("state") == "touchée"):
+                pass # On garde
+            else:
                 z["ignored"] = True
-                z["state"] = "morte" # On la tue définitivement
+                z["state"] = "morte"
                 
         zs = [z for z in st["zones"].values() if live(st, z)]
-        if not zs: out.append("Aucune zone saine (fraîche) à surveiller pour le moment.")
+        if not zs: out.append("Aucune zone active (fraîche ou récente de moins de 48h) à surveiller pour le moment.")
         else:
-            msg = "📊 Zones saines (fraîches) actuelles\n\n"
+            msg = "📊 Zones actives au démarrage\n\n"
             msg += "\n\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
             msg += "\n\n" + by_market(cfg, st, zs)
             out.append(msg)
