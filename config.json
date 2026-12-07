@@ -1,79 +1,43 @@
 {
   "markets": [
-    {
-      "name": "XAUUSD (or)",
-      "symbol": "frxXAUUSD",
-      "short": "XAUUSD",
-      "aliases": ["XAUUSD", "XAU", "GOLD", "OR"]
-    },
-    {
-      "name": "EURUSD",
-      "symbol": "frxEURUSD",
-      "short": "EURUSD",
-      "aliases": ["EURUSD", "EUR"]
-    },
-    {
-      "name": "Volatility 10 Index",
-      "symbol": "R_10",
-      "short": "V10",
-      "aliases": ["V10", "VOL10", "VOLATILITY10"]
-    },
-    {
-      "name": "Volatility 25 Index",
-      "symbol": "R_25",
-      "short": "V25",
-      "aliases": ["V25", "VOL25", "VOLATILITY25"]
-    },
-    {
-      "name": "Volatility 50 Index",
-      "symbol": "R_50",
-      "short": "V50",
-      "aliases": ["V50", "VOL50", "VOLATILITY50"]
-    },
-    {
-      "name": "Volatility 75 Index",
-      "symbol": "R_75",
-      "short": "V75",
-      "aliases": ["V75", "VOL75", "VOLATILITY75"]
-    },
-    {
-      "name": "Volatility 100 Index",
-      "symbol": "R_100",
-      "short": "V100",
-      "aliases": ["V100", "VOL100", "VOLATILITY100"]
-    },
-    {
-      "name": "Volatility 75 (1s) Index",
-      "symbol": "1HZ75V",
-      "short": "V75(1s)",
-      "aliases": ["V751S", "VOL751S", "VOLATILITY751S"]
-    },
-    {
-      "name": "Volatility 30 (1s) Index",
-      "symbol": "1HZ30V",
-      "short": "V30(1s)",
-      "aliases": ["V301S", "VOL301S", "VOLATILITY301S"]
-    },
-    {
-      "name": "Volatility 10 (1s) Index",
-      "symbol": "1HZ10V",
-      "short": "V10(1s)",
-      "aliases": ["V101S", "VOL101S", "VOLATILITY101S"]
-    }
+    { "name": "XAUUSD (or)", "symbol": "frxXAUUSD", "short": "XAUUSD", "session_grid": "forex",
+      "aliases": ["XAUUSD", "XAU", "GOLD", "OR"] },
+    { "name": "EURUSD", "symbol": "frxEURUSD", "short": "EURUSD", "session_grid": "forex",
+      "aliases": ["EURUSD", "EUR"] },
+    { "name": "Volatility 10 Index", "symbol": "R_10", "short": "V10", "session_grid": "indices",
+      "aliases": ["V10", "VOL10", "VOLATILITY10"] },
+    { "name": "Volatility 25 Index", "symbol": "R_25", "short": "V25", "session_grid": "indices",
+      "aliases": ["V25", "VOL25", "VOLATILITY25"] },
+    { "name": "Volatility 50 Index", "symbol": "R_50", "short": "V50", "session_grid": "indices",
+      "aliases": ["V50", "VOL50", "VOLATILITY50"] },
+    { "name": "Volatility 75 Index", "symbol": "R_75", "short": "V75", "session_grid": "indices",
+      "aliases": ["V75", "VOL75", "VOLATILITY75"] },
+    { "name": "Volatility 100 Index", "symbol": "R_100", "short": "V100", "session_grid": "indices",
+      "aliases": ["V100", "VOL100", "VOLATILITY100"] },
+    { "name": "Volatility 75 (1s) Index", "symbol": "1HZ75V", "short": "V75(1s)", "session_grid": "indices",
+      "aliases": ["V751S", "VOL751S", "VOLATILITY751S"] },
+    { "name": "Volatility 30 (1s) Index", "symbol": "1HZ30V", "short": "V30(1s)", "session_grid": "indices",
+      "aliases": ["V301S", "VOL301S", "VOLATILITY301S"] },
+    { "name": "Volatility 10 (1s) Index", "symbol": "1HZ10V", "short": "V10(1s)", "session_grid": "indices",
+      "aliases": ["V101S", "VOL101S", "VOLATILITY101S"] }
   ],
-  "timeframes": ["D1", "H4", "H1"],
-  "confirmation_timeframe": "M30",
-  "bias_candles": {
-    "D1": 30
-  },
-  "gap_atr": 0.2,
-  "nearest": 5,
+  "bias_candles": { "D1": 30 },
+  "neutral_bias": true,
   "window_days": 30,
-  "revisit_cooldown_min": 60,
+  "gap_atr": 0.2,
+  "sweep_min_atr": 0.1,
+  "sweep_lookback": 3,
+  "eq_tol_atr": 0.1,
+  "liq_swing_n": 3,
+  "ob_fvg_overlap": true,
+  "ote_lo": 0.618,
+  "ote_hi": 0.706,
+  "silver_bullet_grids": ["indices"],
+  "proximity_tf": { "D1": "H4", "H4": "H4", "H1": "H1" },
   "approach_atr": 1.0,
-  "prealert_cooldown_min": 180,
+  "prox_pause_m30": 5,
   "prealert_gap_min": 30,
   "prealert_max_lines": 8,
   "prealert_silent": false,
-  "close_max_lines": 12
+  "revisit_cooldown_min": 60
 }
