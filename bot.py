@@ -85,7 +85,7 @@ def paris_hour(epoch):
 # Fenêtres en heure de PARIS. Forex et indices ont des grilles distinctes (vidéo Kill Zones).
 SESSIONS = {
     "forex": [("🌙 Asie", 2, 6), ("🇬🇧 Londres", 8, 11), ("🇺🇸 NY AM", 13, 16), ("🟡 London Close", 16, 18)],
-    "indices": [("🌙 Asie", 2, 6), ("🇬🇧 Londres", 8, 11), ("🇺🇸 NY AM", 14.5, 17), ("🇺🇸 NY PM", 19.5, 22)],
+    "indices": [("🌙 Asie", 2, 6), ("🇬🇧 Londres", 8, 11), ("🇺🇸 NY AM", 14.5, 17), ("🍽️ Lunch NY", 18, 19), ("🇺🇸 NY PM", 19.5, 22)],
 }
 SILVER_BULLET = [(9, 10), (16, 17), (20, 21)]  # Londres, NY AM, NY PM (vidéo : horaires « indices »)
 
@@ -378,12 +378,21 @@ def discover(cs, tf, cfg, pools):
     a = atr(cs)
     min_gap, min_pen = cfg["gap_atr"] * a, cfg.get("sweep_min_atr", 0.1) * a
     first = len(cs) - window_candles(tf, cfg)
-    out = []
+    out, cands, price = [], [], cs[-1]["c"]
     for f in fvgs(cs, "bear"):
         i = f["i"]
         if f["top"] - f["bot"] < min_gap or i < first: continue
         sw = check_sweep(cs, i, pools, min_pen, cfg.get("sweep_lookback", 3))
-        if not sw: continue
+        if not sw:
+            if cfg.get("fvg_requires_sweep", False): continue
+            untouched = all(c["h"] < f["bot"] for c in cs[i + 1:])
+            if not (untouched or cs[i]["t"] >= cs[-1]["t"] - 2 * 86400): continue   # sans sweep : sains ou récents seulement
+        cands.append((f, sw))
+    # FVG sans liquidité balayée : on garde les plus proches du prix seulement (sinon le bot inonde Telegram)
+    nosw = sorted((x for x in cands if not x[1]), key=lambda x: abs(x[0]["bot"] - price))[:cfg.get("fvg_no_sweep_max", 3)]
+    keep = sorted([x for x in cands if x[1]] + nosw, key=lambda x: x[0]["i"])
+    for f, sw in keep:
+        i = f["i"]
         tgt = find_target(pools, f["bot"], cs[i]["t"] + gran)
         s = i - 1
         while s - 1 >= 0 and red(cs[s - 1]): s -= 1
@@ -398,13 +407,29 @@ def discover(cs, tf, cfg, pools):
         out.append(fvg)
         # OB = UNE bougie : la plus proche de l'impulsion dont le corps >= mèches, qui chevauche le FVG
         ob = next((kk for kk in reversed(idx) if body(cs[kk]) >= wicks(cs[kk])), None)
-        if ob is None: continue
+        if ob is None or (not sw and cfg.get("ob_requires_sweep", True)): continue
         ob_bot, ob_top = min(cs[ob]["o"], cs[ob]["c"]), max(cs[ob]["o"], cs[ob]["c"])
         if cfg.get("ob_fvg_overlap", True) and not (ob_bot <= f["top"] and ob_top >= f["bot"]): continue
         fvg["paired"] = True
         out.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[ob]["t"], ti=cs[i]["t"], leg_hi=leg_hi, leg_lo=leg_lo,
                         swept=sw, target=tgt, paired=True))
     return out
+
+def htf_liquidity(z, cache, d, now):
+    """Liquidité non balayée AU-DESSUS d'une zone de vente (EN DESSOUS d'une zone d'achat), sur sa timeframe ou une plus longue :
+    le prix peut aller la chercher avant de réagir. Même timeframe : EQH/EQL seulement ; timeframe plus longue : EQH/EQL/SH/SL."""
+    if z.get("state") == "morte" or z["dir"] != d: return None
+    ref = z["top"] if d == "bear" else -z["bot"]                      # prix de la zone dans l'espace miroir
+    best = None
+    for tf in TFS:
+        if GRAN[tf] < GRAN[z["tf"]]: continue
+        for p in cache.get((z["sym"], tf), []):
+            if p["side"] != "h" or p["sweep_t"] is not None or p["tc"] > now or p["price"] <= ref: continue
+            if p["type"] not in (("EQH", "EQL") if tf == z["tf"] else ("EQH", "EQL", "SH", "SL")): continue
+            if best is None or p["price"] < best[0]["price"]: best = (p, tf)
+    if not best: return None
+    r = pool_real(best[0], d)
+    return dict(type=r["type"], price=r["price"], tf=best[1])
 
 def build_rec(c, sym, tf, d, grid, cfg):
     """Convertit un candidat (espace miroir) en zone en prix RÉELS, avec fib, session, paire."""
@@ -604,7 +629,7 @@ def analyse(cfg, st, data, now):
     kill(st, dead)
 
     index = {zkey(z): zid for zid, z in st["zones"].items()}
-    created, new_dead = [], {}
+    created, new_dead, pcache = [], {}, {}
     for m in cfg["markets"]:
         sym = m["symbol"]
         d = st["bias"].get(sym, {}).get("dir")
@@ -618,6 +643,7 @@ def analyse(cfg, st, data, now):
             cs = closed if d == "bear" else mirror(closed)
             if len(cs) < 20: continue
             pools = find_liquidity(cs, GRAN[tf], cfg, m30f, d1f if tf != "D1" else None)
+            pcache[(sym, tf)] = pools
             for c in discover(cs, tf, cfg, pools):
                 rec = build_rec(c, sym, tf, d, grid, cfg)
                 key = zkey(rec)
@@ -633,15 +659,20 @@ def analyse(cfg, st, data, now):
                 st["next_id"] += 1
     kill(st, new_dead)
     reapply_rules(st)
+    for z in st["zones"].values():                                  # liquidité non balayée au-delà de la zone (timeframes supérieures)
+        d = st["bias"].get(z["sym"], {}).get("dir")
+        if d and (z["sym"], z["tf"]) in pcache: z["above_liq"] = htf_liquidity(z, pcache, d, now)
 
     for zid in created:
         z = st["zones"][zid]
         if z.get("ignored") or z.get("state") == "morte": continue
-        if z.get("state") == "fraîche" or is_recent(z, now):
-            m30 = data.get(z["sym"], {}).get(CONF_TF)
-            entered = contact_update(z, m30, since) if m30 else None
+        m30 = data.get(z["sym"], {}).get(CONF_TF)
+        entered = contact_update(z, m30, since) if m30 else None
+        if z.get("state") == "fraîche" or is_recent(z, now) or entered:
             if entered: register_entry(cfg, z, entered, now, touches)
             else: new_ids.append(zid)
+        else:
+            z["state"], z["ignored"], z["dead_reason"] = "morte", True, "déjà touchée avant d'être vue"
 
     done = set(created)
     for zid, z in st["zones"].items():
@@ -691,6 +722,9 @@ def zone_line(z):
     if sw:
         s += f'\n💧 Liquidité chassée : {sw["type"]} à {fmt_p(sw["price"])}'
         if sw.get("sweep_t"): s += f' ({dt_full(sw["sweep_t"])})'
+    elif z["kind"] == "FVG": s += "\n💧 Aucune liquidité balayée juste avant (FVG moins fiable)"
+    al = z.get("above_liq")
+    if al: s += f'\n⚠️ {al["type"]} {al["tf"]} non balayé à {fmt_p(al["price"])} {"au-dessus" if z["dir"] == "bear" else "en dessous"} : le prix peut aller le chercher avant de réagir'
     if tg: s += f'\n🎯 Cible (TP) : {tg["type"]} à {fmt_p(tg["price"])}' + (" ✔ déjà atteinte" if tg.get("hit") else "")
     return s
 
@@ -707,6 +741,76 @@ def by_market(cfg, st, zs, head=""):
 
 def touch_msg(cfg, z, reason):
     return f"🎯 CONFIRMATION — {names(cfg)[z['sym']]}\n{zone_line(z)}\n{reason}"
+
+# ───────────────────────── Qualité du moment : Killzone + contexte du jour ─────────────────────────
+LEVEL_ICON = {"good": "✅", "mid": "🟡", "bad": "⛔", "na": "➖"}
+LEVEL_ORDER = {"bad": 0, "mid": 1, "good": 2}
+SESSION_RATING = {"🇬🇧 Londres": "good", "🇺🇸 NY AM": "good", "🇺🇸 NY PM": "good", "🟡 London Close": "mid",
+                  "🌙 Asie": "mid", "🍽️ Lunch NY": "bad", "💤 Hors Killzone": "bad"}
+SESSION_NOTE = {"good": "fenêtre où l'algorithme est actif", "mid": "volume plus faible, confirmation obligatoire",
+                "bad": "à éviter pour entrer"}
+
+def grid_of(cfg, sym):
+    for m in cfg["markets"]:
+        if m["symbol"] == sym: return m.get("session_grid", "forex")
+    return "forex"
+
+def asian_range(cs, a0, a1):
+    w = [c for c in cs if a0 <= c["t"] < a1]
+    return (max(c["h"] for c in w), min(c["l"] for c in w)) if len(w) >= 6 else None
+
+def day_context(cd, d, now):
+    """Contexte du jour (vidéo Kill Zones), en prix réels : la manipulation d'Asie a-t-elle eu lieu dans le bon sens ?
+    Biais baissier : on attend le balayage de l'Asian High ; haussier : celui de l'Asian Low.
+    Mauvais jours : les deux côtés balayés (« sick and destroy »), Asie anormalement active, manipulation à contre-sens."""
+    if not cd or not cd[0] or d not in ("bear", "bull"): return None
+    cs = cd[0] + ([cd[1]] if cd[1] else [])
+    off = paris_offset(now)
+    p = time.gmtime(now + off * 3600)
+    d0 = calendar.timegm((p.tm_year, p.tm_mon, p.tm_mday, 0, 0, 0)) - off * 3600
+    a0, a1 = d0 + 2 * 3600, d0 + 6 * 3600
+    today = asian_range(cs, a0, a1)
+    if now < a1 or not today:
+        return dict(level="mid", txt="Asie du jour absente ou en cours : contexte pas encore lisible")
+    hi, lo = today
+    after = [c for c in cs if c["t"] >= a1]
+    took_h, took_l = any(c["h"] > hi for c in after), any(c["l"] < lo for c in after)
+    prev = [r[0] - r[1] for r in (asian_range(cs, a0 - 86400 * k, a1 - 86400 * k) for k in range(1, 11)) if r]
+    if len(prev) >= 3 and (hi - lo) > 1.5 * sorted(prev)[len(prev) // 2]:
+        return dict(level="bad", txt="Asie anormalement active : journée dangereuse (stops chassés, TP esquivés)")
+    if took_h and took_l:
+        return dict(level="bad", txt="Asian High ET Low balayés (« sick and destroy ») : journée désordonnée, évite")
+    good_sweep, bad_sweep = (took_h, took_l) if d == "bear" else (took_l, took_h)
+    if good_sweep: return dict(level="good", txt=f"Manipulation dans le bon sens ({'Asian High' if d == 'bear' else 'Asian Low'} balayé)")
+    if bad_sweep: return dict(level="bad", txt=f"Manipulation à contre-sens du biais ({'Asian Low' if d == 'bear' else 'Asian High'} pris) : évite")
+    return dict(level="mid", txt="Pas encore de manipulation de l'Asie : attends qu'elle ait lieu")
+
+def entry_quality(cfg, data, sym, d, epoch, now):
+    """Probabilité de bonne réaction quand le prix revient sur une zone : session à l'instant du retour + contexte du jour."""
+    grid = grid_of(cfg, sym)
+    if grid == "none":
+        return dict(level="na", lines=["🕒 Marché synthétique 24/7 : pas de Killzone applicable"])
+    name, sb = get_session(epoch, grid, tuple(cfg.get("silver_bullet_grids", ["indices"])))
+    lvl = SESSION_RATING.get(name, "mid")
+    lines = [f"⏰ {name}{' 🔫 Silver Bullet' if sb else ''} {LEVEL_ICON[lvl]} {SESSION_NOTE[lvl]}"]
+    ctx = day_context(data.get(sym, {}).get(CONF_TF), d, now)
+    if ctx:
+        lines.append(f"📅 {ctx['txt']} {LEVEL_ICON[ctx['level']]}")
+        if LEVEL_ORDER[ctx["level"]] < LEVEL_ORDER[lvl]: lvl = ctx["level"]
+    lines.append({"good": "Verdict : ✅ FENÊTRE FAVORABLE pour une réaction",
+                  "mid": "Verdict : 🟡 FENÊTRE MOYENNE, attends une clôture de confirmation",
+                  "bad": "Verdict : ⛔ FENÊTRE À ÉVITER (le prix peut réagir, la probabilité est faible)"}[lvl])
+    return dict(level=lvl, lines=lines)
+
+def market_context(cfg, st, data, m, now):
+    sym = m["symbol"]
+    q = entry_quality(cfg, data, sym, st["bias"].get(sym, {}).get("dir"), now, now)
+    return f"{m.get('short', m['name'])} · biais {dir_text(st['bias'].get(sym, {}).get('dir'))}\n   " + "\n   ".join(q["lines"])
+
+def qitem(cfg, text, levels):
+    """Message dont la notification est coupée si TOUTES les fenêtres concernées sont à éviter."""
+    mute = cfg.get("killzone_mute_bad", True) and levels and all(l == "bad" for l in levels)
+    return dict(text=text, silent=bool(mute))
 
 PRE_DEFAULTS = {"approach_atr": 1.0, "prealert_gap_min": 30, "prealert_silent": False, "prealert_max_lines": 8, "prox_pause_m30": 5}
 def pre(cfg, key): return cfg.get(key, PRE_DEFAULTS[key])
@@ -726,23 +830,21 @@ def proximity(cfg, st, data, now):
             if n_new < pre(cfg, "prox_pause_m30"): continue
             z["prox_count"], z["prox_pause_t"] = 0, None
         closed, fm = cd
-        price = (fm or closed[-1])["c"]
-        thr = pre(cfg, "approach_atr") * atr(closed)
-        if thr <= 0 or price <= 0: continue
-        pos = "above" if price > z["top"] else ("below" if price < z["bot"] else "in")
-        dist = {"above": price - z["top"], "below": z["bot"] - price}.get(pos, 0.0)
-        if "pre_armed" not in z: z["pre_armed"] = dist > thr
-        elif pos == "in" or z.get("inside"): z["pre_armed"] = False
-        elif dist > 2 * thr: z["pre_armed"] = True
-        elif z["pre_armed"] and dist <= thr:
-            approaches.append(dict(z=z, pos=pos, price=price, pct=100 * dist / price))
+        cur = fm or closed[-1]
+        cid = fm["t"] if fm else closed[-1]["t"] + GRAN[prox_tf(cfg, z["tf"])]      # identifiant de la bougie jugée
+        price, thr = cur["c"], pre(cfg, "approach_atr") * atr(closed)
+        if thr <= 0 or price <= 0 or z.get("inside") or z.get("prox_cid") == cid: continue
+        if hit_zone(z, cur): continue                                                # contact : alerte « retour sur zone »
+        pos = "above" if price > z["top"] else "below"
+        dist = price - z["top"] if pos == "above" else z["bot"] - price
+        if dist <= thr: approaches.append(dict(z=z, pos=pos, price=price, pct=100 * dist / price, cid=cid))
     return approaches
 
 def prealert_digest(cfg, st, approaches, now, data=None):
     if not st.get("prealerts", True) or not approaches: return None
     if now - st.get("last_prealert", 0) < pre(cfg, "prealert_gap_min") * 60: return None  # rien n'est consommé
     ap = sorted(approaches, key=lambda a: a["pct"])[:pre(cfg, "prealert_max_lines")]
-    nm, out, cur = names(cfg), ["⚠️ Approche de zones"], None
+    nm, out, cur = names(cfg), ["⚠️ ATTENTION ! ATTENTION ! Le prix est sur le point de toucher une zone"], None
     for a in ap:
         if a["z"]["sym"] != cur:
             cur = a["z"]["sym"]
@@ -751,7 +853,7 @@ def prealert_digest(cfg, st, approaches, now, data=None):
     st["last_prealert"] = now
     for a in ap:  # alertes réellement envoyées : on compte maintenant
         z = a["z"]
-        z["pre_armed"] = False
+        z["prox_cid"] = a["cid"]
         z["prox_count"] = z.get("prox_count", 0) + 1
         if z["prox_count"] >= 2:
             m30 = (data or {}).get(z["sym"], {}).get(CONF_TF)
@@ -880,6 +982,7 @@ HELP = ("🤖 Commandes\n"
         "• /desactiver XAUUSD H1 FVG OB → désactive et enregistre une règle\n"
         "• /activer = l'inverse · /regles → affiche l'historique\n"
         "• /diag V50 H1 → explique la détection d'un marché\n"
+        "• /contexte XAUUSD → la fenêtre actuelle est-elle bonne pour entrer ? (Killzone + manipulation du jour)\n"
         "Analyse : D1/H4/H1 · Liquidité : EQH/EQL/Asian/PDH-PDL · Killzones (heure de Paris)\n"
         "Non gérés : H2, M15, IFVG, BPR (seuls D1/H4/H1/M30 et FVG/OB)")
 
@@ -984,6 +1087,10 @@ def handle(tg, cfg, st, text, now, data=None):
         elif cmd == "/ignorees":
             zs = [z for z in st["zones"].values() if z.get("ignored") and z.get("state") != "morte"]
             tg.send("🚫 Zones ignorées\n" + "\n".join(zone_line(z) for z in zs) if zs else "Aucune zone ignorée.")
+        elif cmd in ("/contexte", "/killzone", "/kz"):
+            market = parse_args(cfg, arg)[2]
+            ms = [market] if market else cfg["markets"]
+            tg.send("⏰ Contexte horaire maintenant (heure de Paris)\n\n" + "\n\n".join(market_context(cfg, st, data or {}, m, now) for m in ms))
         elif cmd == "/diag":
             ids, tfs, market, words = parse_args(cfg, arg)
             if not market: tg.send("Exemple : /diag V50 H1")
@@ -1026,7 +1133,7 @@ def diag(cfg, st, data, market, tf, now):
         if sw:
             r = pool_real(sw, d)
             lines.append(f"{head} · ✅ Sweep {r['type']} à {fmt_p(r['price'])}")
-        else: lines.append(f"{head} · ❌ Pas de sweep de liquidité valide")
+        else: lines.append(f"{head} · ⚠️ Pas de sweep (FVG gardé, OB refusé)")
     return "\n".join(lines)
 
 def handle_update(tg, cfg, st, u, now, data):
@@ -1109,22 +1216,34 @@ def run(mode="", deriv=None, tg=None, now=None):
                 z["ignored"], z["state"] = True, "morte"
                 z.setdefault("dead_reason", "ancienne zone déjà touchée (démarrage)")
         zs = [z for z in st["zones"].values() if live(st, z, now)]
-        if not zs: out.append("Aucune zone valide (ayant chassé une liquidité) à surveiller pour le moment.")
+        if not zs: out.append("Aucune zone valide à surveiller pour le moment.")
         else:
             msg = "📊 Zones actives (SMC - Liquidité & Killzones)\n\n"
             msg += "\n\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
             msg += "\n\n" + by_market(cfg, st, zs)
             out.append(msg)
+        for a in approaches: a["z"]["prox_cid"] = a["cid"]      # rien d'annoncé sur ce qui est déjà là au démarrage
         st["initialized"] = True
     else:
         zs_new = [st["zones"][i] for i in new_ids if live(st, st["zones"][i], now)]
         if zs_new: out.append("🆕 Nouvelles zones (SMC)\n\n" + by_market(cfg, st, zs_new))
+        def quality(z, epoch): return entry_quality(cfg, data, z["sym"], z["dir"], epoch, now)
         for zid in touches:
             z = st["zones"].get(zid)
-            if z and live(st, z, now): out.append(touch_msg(cfg, z, "Le prix est revenu sur la zone."))
-        for zid, reason in alerts:
-            z = st["zones"].get(zid)
-            if z and live(st, z, now): out.append(touch_msg(cfg, z, f"Confirmation : {reason}"))
+            if z and live(st, z, now):
+                q = quality(z, z.get("touch_t") or now)
+                out.append(qitem(cfg, touch_msg(cfg, z, "Le prix est revenu sur la zone.") + "\n" + "\n".join(q["lines"]), [q["level"]]))
+        if alerts:                                    # toutes les confirmations du passage : UN seul message
+            by = {}
+            for zid, reason in alerts:
+                z = st["zones"].get(zid)
+                if z and live(st, z, now): by.setdefault(zid, []).append(reason)
+            if by:
+                blocks, lv = [], []
+                for zid, rs in by.items():
+                    z = st["zones"][zid]; q = quality(z, now); lv.append(q["level"])
+                    blocks.append(f"{names(cfg)[z['sym']]}\n{zone_line(z)}\n" + "\n".join("• " + r for r in rs) + "\n" + "\n".join(q["lines"]))
+                out.append(qitem(cfg, "🎯 CONFIRMATIONS (clôtures)\n\n" + "\n\n".join(blocks), lv))
         msg = prealert_digest(cfg, st, approaches, now, data)
         if msg: out.append(msg)
 
