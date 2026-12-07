@@ -1,6 +1,8 @@
 # bot.py
 #!/usr/bin/env python3
-"""Bot Telegram : zones OB / FVG (SIBI, BISI) sur D1, H4, H1 (marchés Deriv)."""
+"""Bot Telegram : zones OB / FVG (SIBI, BISI) avec logique de Liquidité (Smart Money).
+Seules les zones ayant chassé une liquidité évidente sont conservées.
+"""
 
 import calendar
 import datetime
@@ -81,7 +83,6 @@ def load_state():
         z = st["zones"][zid]
         if z.get("tf") not in TFS or z.get("kind") not in ("FVG", "OB"):
             del st["zones"][zid]
-            
     return st
 
 def save_state(st):
@@ -142,33 +143,102 @@ class Telegram:
         try: self.api("answerCallbackQuery", {"callback_query_id": cb_id, "text": text})
         except Exception: pass
 
-# ───────────────────────── Bougies ─────────────────────────
+# ───────────────────────── Bougies & Liquidité ─────────────────────────
 def mirror(cs): return [dict(t=c["t"], o=-c["o"], h=-c["l"], l=-c["h"], c=-c["c"]) for c in cs]
 def body(c): return abs(c["c"] - c["o"])
 def wicks(c): return (c["h"] - max(c["o"], c["c"])) + (min(c["o"], c["c"]) - c["l"])
 def red(c): return c["c"] < c["o"]
 def green(c): return c["c"] > c["o"]
+
 def atr(cs, n=14):
     r = [c["h"] - c["l"] for c in cs[-n:]]
     return sum(r) / len(r) if r else 0.0
+
 def split(cs, gran, now):
     if cs and cs[-1]["t"] + gran > now: return cs[:-1], cs[-1]
     return cs, None
+
 def swings(cs, n=2):
     H, L = [], []
     for k in range(n, len(cs) - n):
-        if all(cs[k]["h"] > cs[j]["h"] for j in range(k - n, k + n + 1) if j != k): H.append(cs[k]["h"])
-        if all(cs[k]["l"] < cs[j]["l"] for j in range(k - n, k + n + 1) if j != k): L.append(cs[k]["l"])
+        if all(cs[k]["h"] > cs[j]["h"] for j in range(k - n, k + n + 1) if j != k): H.append((k, cs[k]["h"]))
+        if all(cs[k]["l"] < cs[j]["l"] for j in range(k - n, k + n + 1) if j != k): L.append((k, cs[k]["l"]))
     return H, L
+
+def find_liquidity(cs):
+    """Détecte les pools de liquidité (Equal Highs, Equal Lows, Swing Highs/Lows)."""
+    H, L = swings(cs, 2)
+    liquidity = []
+    # Equal Highs / Swing Highs
+    for i in range(len(H)):
+        for j in range(i+1, len(H)):
+            k1, h1 = H[i]
+            k2, h2 = H[j]
+            # Si l'écart est inférieur à 0.1%, c'est de l'Equal High
+            if abs(h1 - h2) / h1 <= 0.001:
+                liquidity.append({"type": "EQH", "price": max(h1, h2), "t": cs[k2]["t"], "idx": k2})
+            else:
+                liquidity.append({"type": "SH", "price": h1, "t": cs[k1]["t"], "idx": k1})
+                liquidity.append({"type": "SH", "price": h2, "t": cs[k2]["t"], "idx": k2})
+    # Equal Lows / Swing Lows
+    for i in range(len(L)):
+        for j in range(i+1, len(L)):
+            k1, l1 = L[i]
+            k2, l2 = L[j]
+            if abs(l1 - l2) / l1 <= 0.001:
+                liquidity.append({"type": "EQL", "price": min(l1, l2), "t": cs[k2]["t"], "idx": k2})
+            else:
+                liquidity.append({"type": "SL", "price": l1, "t": cs[k1]["t"], "idx": k1})
+                liquidity.append({"type": "SL", "price": l2, "t": cs[k2]["t"], "idx": k2})
+    # Trier par prix pour faciliter la recherche de cibles
+    return sorted(liquidity, key=lambda x: x["price"])
+
+def check_sweep(cs, fvg_idx, liq_pools, direction):
+    """Vérifie si une liquidité a été chassée avant/pendant la création du FVG."""
+    # On regarde les 3 bougies qui précèdent ou forment le FVG
+    start_idx = max(0, fvg_idx - 3)
+    for c_idx in range(start_idx, fvg_idx + 1):
+        c = cs[c_idx]
+        for liq in liq_pools:
+            if direction == "bear" and liq["type"] in ("EQH", "SH"):
+                # Pour un SIBI, on cherche un sweep vers le haut
+                if c["h"] > liq["price"] and c["c"] < liq["price"]:
+                    return liq
+            elif direction == "bull" and liq["type"] in ("EQL", "SL"):
+                # Pour un BISI, on cherche un sweep vers le bas
+                if c["l"] < liq["price"] and c["c"] > liq["price"]:
+                    return liq
+    return None
+
+def find_target(cs, current_price, liq_pools, direction):
+    """Trouve la prochaine poche de liquidité opposée."""
+    targets = []
+    if direction == "bear":
+        # Cible vers le bas (EQL, SL)
+        for liq in liq_pools:
+            if liq["type"] in ("EQL", "SL") and liq["price"] < current_price:
+                targets.append(liq)
+    else:
+        # Cible vers le haut (EQH, SH)
+        for liq in liq_pools:
+            if liq["type"] in ("EQH", "SH") and liq["price"] > current_price:
+                targets.append(liq)
+    
+    if not targets: return None
+    # Prendre la cible la plus proche
+    return sorted(targets, key=lambda x: abs(x["price"] - current_price))[0]
+
 def auto_direction(cs):
     H, L = swings(cs)
+    if not H or not L: return "bull", "faible"
     close = cs[-1]["c"]
-    if L and close < min(L): return "bear", "structure"
-    if H and close > max(H): return "bull", "structure"
+    if close < min(l[1] for l in L): return "bear", "structure"
+    if close > max(h[1] for h in H): return "bull", "structure"
     if len(H) >= 2 and len(L) >= 2:
-        if H[-1] < H[-2] and L[-1] < L[-2]: return "bear", "structure"
-        if H[-1] > H[-2] and L[-1] > L[-2]: return "bull", "structure"
+        if H[-1][1] < H[-2][1] and L[-1][1] < L[-2][1]: return "bear", "structure"
+        if H[-1][1] > H[-2][1] and L[-1][1] > L[-2][1]: return "bull", "structure"
     return ("bear" if close < cs[0]["c"] else "bull"), "faible"
+
 def fvgs(cs, kind):
     out = []
     for i in range(2, len(cs)):
@@ -176,6 +246,7 @@ def fvgs(cs, kind):
         if kind == "bear" and c3["h"] < c1["l"] and red(c2): out.append(dict(i=i, bot=c3["h"], top=c1["l"]))
         if kind == "bull" and c3["l"] > c1["h"] and green(c2): out.append(dict(i=i, bot=c1["h"], top=c3["l"]))
     return out
+
 def state_from(cs, fm, k, bot, top):
     st = "fraîche"
     for j in range(k + 1, len(cs)):
@@ -183,6 +254,7 @@ def state_from(cs, fm, k, bot, top):
         if cs[j]["h"] >= bot: st = "touchée"
     if fm and fm["h"] >= bot: st = "touchée"
     return st
+
 def to_real(bot, top, d): return (bot, top) if d == "bear" else (-top, -bot)
 
 # ───────────────────────── Découverte des zones ─────────────────────────
@@ -191,6 +263,8 @@ def discover(cs, fm, tf, cfg, now, since=None):
     price = (fm or cs[-1])["c"]
     min_gap = cfg["gap_atr"] * atr(cs)
     first = len(cs) - window_candles(tf, cfg)
+    liq_pools = find_liquidity(cs)
+    
     def near(lo, hi): return 0.0 if lo <= price <= hi else min(abs(lo - price), abs(hi - price))
     cands = []
     bears, bulls = fvgs(cs, "bear"), fvgs(cs, "bull")
@@ -199,72 +273,79 @@ def discover(cs, fm, tf, cfg, now, since=None):
     good = [f for f in bears if f["top"] - f["bot"] >= min_gap and f["i"] >= first]
     good.sort(key=lambda f: near(f["bot"], f["top"]))
     for f in good[:cfg["nearest"]]:
-        i = f["i"]; s = i - 1
+        i = f["i"]
+        swept = check_sweep(cs, i, liq_pools, "bear")
+        if not swept: continue # 🟢 FILTRE STRICT : Doit avoir chassé une liquidité
+        
+        target = find_target(cs, f["bot"], liq_pools, "bear")
+        
+        s = i - 1
         while s - 1 >= 0 and red(cs[s - 1]): s -= 1
         idx, k = [], s - 1
         while k >= 0 and green(cs[k]) and len(idx) < 3: idx.append(k); k -= 1
         idx.reverse()
         start = idx[0] if idx else max(0, s - 1)
         legtop = max(c["h"] for c in cs[start:i + 1])
-        cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legtop))
+        
+        cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legtop, 
+                          swept=swept, target=target))
+                          
         valid = [k for k in idx if body(cs[k]) >= wicks(cs[k])]
         if valid:
             ob_bot = min(min(cs[k]["o"], cs[k]["c"]) for k in valid)
             ob_top = max(max(cs[k]["o"], cs[k]["c"]) for k in valid)
             if bool(ob_bot <= f["top"] and ob_top >= f["bot"]):
-                cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legtop, has_fvg=True))
+                cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legtop, has_fvg=True,
+                                  swept=swept, target=target))
 
     # FVG HAUSSIERS
     good_bulls = [f for f in bulls if f["top"] - f["bot"] >= min_gap and f["i"] >= first]
     good_bulls.sort(key=lambda f: near(f["bot"], f["top"]))
     for f in good_bulls[:cfg["nearest"]]:
-        i = f["i"]; s = i - 1
+        i = f["i"]
+        swept = check_sweep(cs, i, liq_pools, "bull")
+        if not swept: continue
+        
+        target = find_target(cs, f["top"], liq_pools, "bull")
+        
+        s = i - 1
         while s - 1 >= 0 and green(cs[s - 1]): s -= 1
         idx, k = [], s - 1
         while k >= 0 and red(cs[k]) and len(idx) < 3: idx.append(k); k -= 1
         idx.reverse()
         start = idx[0] if idx else max(0, s - 1)
         legbot = min(c["l"] for c in cs[start:i + 1])
-        cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legbot))
+        
+        cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legbot,
+                          swept=swept, target=target))
+                          
         valid = [k for k in idx if body(cs[k]) >= wicks(cs[k])]
         if valid:
             ob_bot = min(min(cs[k]["o"], cs[k]["c"]) for k in valid)
             ob_top = max(max(cs[k]["o"], cs[k]["c"]) for k in valid)
             if bool(ob_bot <= f["top"] and ob_top >= f["bot"]):
-                cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legbot, has_fvg=True))
+                cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legbot, has_fvg=True,
+                                  swept=swept, target=target))
     return cands
 
 def refresh(z, closed, fm):
     cs = closed if z["dir"] == "bear" else mirror(closed)
     f = fm if (fm is None or z["dir"] == "bear") else mirror([fm])[0]
     k = next((j for j in range(len(cs)) if cs[j]["t"] == z["ti"]), None)
-    if k is None:
-        if cs and z["ti"] < cs[0]["t"]:
-            bot, top = to_real(z["bot"], z["top"], z["dir"])
-            new = state_from(cs, f, -1, bot, top)
-            if RANK.get(new, 0) > RANK.get(z.get("state"), 0) and z.get("state") != "morte":
-                z["state"] = new
-        return
+    if k is None: return
     bot, top = to_real(z["bot"], z["top"], z["dir"])
     new = state_from(cs, f, k, bot, top)
     if RANK.get(new, 0) > RANK.get(z.get("state"), 0) and z.get("state") != "morte":
         z["state"] = new
-    if "start" in z:
-        start = z["start"] if z["dir"] == "bear" else -z["start"]
-        end = min(c["l"] for c in cs[k:])
-        for j in range(k, len(cs)):
-            if cs[j]["c"] > start: end = min(c["l"] for c in cs[k:j + 1]); break
-        if f and f["c"] <= start: end = min(end, f["l"])
-        mid = (start + end) / 2
-        z["fib50"] = mid if z["dir"] == "bear" else -mid
-        z["fib_touched"] = any(c["h"] >= mid for c in cs[k + 1:]) or bool(f and f["h"] >= mid)
 
 def zkey(z): return f'{z["sym"]}|{z["tf"]}|{z["kind"]}|{z["dir"]}|{z["t"]}|{z["bot"]:.6g}|{z["top"]:.6g}'
+
 def premium(z):
     f = z.get("fib50")
     if f is None: return None
     if z["dir"] == "bear": return "fav" if z["bot"] >= f else ("cheval" if z["top"] >= f else "defav")
     return "fav" if z["top"] <= f else ("cheval" if z["bot"] <= f else "defav")
+
 def prem_tag(z):
     p = premium(z)
     if p == "fav": return "💎 OTE"
@@ -276,9 +357,11 @@ def direction_of(cfg, st, sym, dm):
     if man: return man, "manuel"
     return auto_direction(dm["D1"][0][-cfg["bias_candles"]["D1"]:])
 
-def live(st, z):
-    # 🟢 CORRECTION : Une zone touchée reste "live" (affichable) tant qu'elle n'est ni morte ni ignorée.
-    return not z.get("ignored") and z.get("state") not in ("morte", "cassée")
+def live(st, z, now):
+    if z.get("ignored") or z.get("state") == "morte": return False
+    is_recent = (now - z["t"] <= 2 * 86400)
+    if z.get("state") == "cassée" and not is_recent: return False
+    return True
 
 def contact_update(z, m30, since):
     cl, fm = m30
@@ -369,14 +452,15 @@ def analyse(cfg, st, data, now):
                 index[key] = str(rec["id"])
                 st["next_id"] += 1
                 
-                # 🟢 On ajoute aux nouvelles zones si c'est frais ou touché
-                if not rec["ignored"] and rec.get("state") in ("fraîche", "touchée"):
-                    prox_tf = conf_tfs(tf)[-1]
-                    m30 = data.get(sym, {}).get(prox_tf)
-                    if m30:
-                        entered = contact_update(rec, m30, since)
-                        if entered: register_entry(cfg, rec, entered, data, now, touches)
-                        else: new_ids.append(str(rec["id"]))
+                if not rec["ignored"]:
+                    is_recent = (now - rec["t"] <= 2 * 86400)
+                    if rec.get("state") == "fraîche" or is_recent:
+                        prox_tf = conf_tfs(tf)[-1]
+                        m30 = data.get(sym, {}).get(prox_tf)
+                        if m30:
+                            entered = contact_update(rec, m30, since)
+                            if entered: register_entry(cfg, rec, entered, data, now, touches)
+                            else: new_ids.append(str(rec["id"]))
 
     for zid, z in st["zones"].items():
         if z.get("ignored") or z.get("state") == "morte": continue
@@ -409,6 +493,12 @@ def zone_line(z):
     t = prem_tag(z)
     if t: s += f" · {t}"
     s += f' · formée {dt_full(z["t"])} · {state_tag(z)}'
+    
+    # 🟢 AJOUT LIQUIDITÉ & CIBLE
+    if z.get("swept"):
+        s += f'\n💧 Liquidité chassée : {z["swept"]["type"]} à {fmt_p(z["swept"]["price"])}'
+    if z.get("target"):
+        s += f'\n🎯 Cible (TP) : {z["target"]["type"]} à {fmt_p(z["target"]["price"])}'
     return s
 
 def by_market(cfg, st, zs, head=""):
@@ -419,6 +509,7 @@ def by_market(cfg, st, zs, head=""):
             if out: out.extend(["", ""])
             out.append(f'{head}{nm[cur]} — {dir_text(st["bias"].get(cur, {}).get("dir", "bull"))}')
         out.append(zone_line(z))
+        out.append("") # Espace entre les zones
     return "\n".join(out).strip()
 
 def touch_msg(cfg, z, reason):
@@ -430,7 +521,9 @@ def pre(cfg, key): return cfg.get(key, PRE_DEFAULTS[key])
 def proximity(cfg, st, data, now):
     approaches = []
     for z in st["zones"].values():
-        if z.get("ignored") or z.get("state") in ("morte", "cassée"): continue
+        if z.get("ignored") or z.get("state") == "morte": continue
+        is_recent = (now - z["t"] <= 2 * 86400)
+        if z.get("state") == "cassée" and not is_recent: continue
         prox_tf = conf_tfs(z["tf"])[-1]
         cd = data.get(z["sym"], {}).get(prox_tf)
         if not cd or not cd[0]: continue
@@ -463,15 +556,16 @@ def prealert_digest(cfg, st, approaches, now):
         if a["z"]["sym"] != cur:
             cur = a["z"]["sym"]
             out.append(f"\n{nm[cur]} · prix {fmt_p(a['price'])}")
-        out.append("• " + zone_line(a["z"]))
+        out.append("• " + zone_line(a["z"]).replace("\n", " | "))
     st["last_prealert"] = now
     for a in ap: a["z"]["pre_armed"] = False
     return dict(text="\n".join(out), silent=bool(pre(cfg, "prealert_silent")))
 
 # ───────────────────────── Commandes ─────────────────────────
+# [Les fonctions de commandes restent identiques à la version précédente]
 KIND_WORDS = {"FVG": "FVG", "SIBI": "FVG", "BISI": "FVG", "OB": "OB"}
 TOUCHED = ("touchée", "cassée")
-STATE_WORDS = {"TOUCHE": TOUCHED, "TOUCHEE": TOUCHED, "TOUCHES": TOUCHED, "TOUCHEES": TOUCHED,
+STATE_WORDS = {"TOUCHE": TOUCHED, "TOUCHEE": TOUCHED, "TOUCHES": TOUCHED, "TOUCHES": TOUCHED,
                "CASSE": ("cassée",), "CASSEE": ("cassée",), "CASSES": ("cassée",), "CASSEES": ("cassée",),
                "FRAICHE": ("fraîche",), "FRAICHES": ("fraîche",), "SAINE": ("fraîche",), "SAINES": ("fraîche",)}
 FILLER = {"DEJA", "TOUT", "TOUS", "TOUTES", "LES", "LE", "LA", "ZONE", "ZONES", "DE", "DES", "D", "L", "SUR", "POUR", "ET",
@@ -585,7 +679,7 @@ HELP = ("🤖 Commandes\n"
         "• /desactiver XAUUSD H1 FVG OB → désactive et enregistre une règle\n"
         "• /activer = l'inverse · /regles → affiche l'historique\n"
         "• /diag V50 H1 → explique le suivi d'une zone\n"
-        "Analyse : D1/H4/H1 · Confirmations : D1/H4/H1/M30")
+        "Analyse : D1/H4/H1 · Liquidité : EQH/EQL")
 
 def parse_args(cfg, text):
     ids, tfs, rest, words = [], [], [], []
@@ -634,7 +728,7 @@ def handle(tg, cfg, st, text, now, data=None):
         if cmd in ("/start", "/aide", "/help"): tg.send(HELP)
         elif cmd == "/vider_regles":
             st["rules"] = []
-            for z in st["zones"].values(): z["ignored"] = False 
+            for z in st["zones"].values(): z["ignored"] = False
             tg.send("🧹 Toutes les règles ont été effacées. Les zones ignorées par le passé sont réactivées.")
         elif cmd == "/regles":
             if not st["rules"]: tg.send("Aucune règle enregistrée.")
@@ -644,7 +738,7 @@ def handle(tg, cfg, st, text, now, data=None):
                 tg.send(msg)
         elif cmd == "/etat":
             nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
-            tg.send("📍 Biais par marché\n" + "\n".join(f"{names(cfg).get(m['symbol'], m['symbol'])} : {dir_text(st['bias'].get(m['symbol'], {}).get('dir', 'bull'))}" for m in cfg["markets"]) + f"\n\nZones actives : {sum(1 for z in st['zones'].values() if live(st, z))} · ignorées/mortes : {nz}")
+            tg.send("📍 Biais par marché\n" + "\n".join(f"{names(cfg).get(m['symbol'], m['symbol'])} : {dir_text(st['bias'].get(m['symbol'], {}).get('dir', 'bull'))}" for m in cfg["markets"]) + f"\n\nZones actives : {sum(1 for z in st['zones'].values() if live(st, z, now))} · ignorées/mortes : {nz}")
         elif cmd == "/attention":
             a = strip_acc(arg.strip().lower())
             if a in ("on", "oui", "activer", "activees"): st["prealerts"] = True; tg.send("🔔 Alertes activées.")
@@ -653,13 +747,13 @@ def handle(tg, cfg, st, text, now, data=None):
         elif cmd in ("/desactiver", "/desactive"): tg.send(bulk_command(cfg, st, arg, now, True))
         elif cmd in ("/activer", "/reactiver", "/active"): tg.send(bulk_command(cfg, st, arg, now, False))
         elif cmd == "/zones":
-            zs = [z for z in st["zones"].values() if live(st, z)]
+            zs = [z for z in st["zones"].values() if live(st, z, now)]
             tg.send("📋 Zones actives\n\n" + by_market(cfg, st, zs) if zs else "Aucune zone active.")
         elif cmd == "/liste":
             market = parse_args(cfg, arg)[2]
             if not market: tg.send("Précise le marché, par exemple : /liste XAUUSD")
             else:
-                zs = [z for z in st["zones"].values() if live(st, z) and z["sym"] == market["symbol"]]
+                zs = [z for z in st["zones"].values() if live(st, z, now) and z["sym"] == market["symbol"]]
                 tg.send("📋 " + bias_line(cfg, st, market["symbol"]) + "\n" + ("\n".join(zone_line(z) for z in zs) if zs else "Aucune zone active."))
         elif cmd == "/ignorer":
             done = apply_ignore(cfg, st, arg, now)
@@ -687,7 +781,7 @@ def handle(tg, cfg, st, text, now, data=None):
     if m_en and not m_dis: tg.send(bulk_command(cfg, st, enable_pattern.sub("", t).strip(), now, False)); return
     market = parse_args(cfg, t)[2]
     if market:
-        zs = [z for z in st["zones"].values() if live(st, z) and z["sym"] == market["symbol"]]
+        zs = [z for z in st["zones"].values() if live(st, z, now) and z["sym"] == market["symbol"]]
         tg.send("📋 " + bias_line(cfg, st, market["symbol"]) + "\n" + ("\n".join(zone_line(z) for z in zs) if zs else "Aucune zone active."))
     else: tg.send("Je n'ai pas reconnu ce marché. /aide")
 
@@ -705,22 +799,20 @@ def diag(cfg, st, data, market, tf, now):
     if not d or not dm: return f"{nm} {tf} : données indisponibles."
     closed, fm = dm
     cs = closed if d == "bear" else mirror(closed)
-    min_gap, wc = cfg["gap_atr"] * atr(cs), window_candles(tf, cfg)
-    first = len(cs) - wc
+    liq_pools = find_liquidity(cs)
     found = fvgs(cs, "bear" if d == "bear" else "bull")
-    name = "SIBI" if d == "bear" else "BISI"
-    lines = [f"🔍 {nm} {tf} — biais {dir_text(d)} · {len(closed)} bougies · fenêtre {wc} bougies · {name} < {fmt_p(min_gap)} ignorés"]
+    lines = [f"🔍 {nm} {tf} — biais {dir_text(d)} · {len(closed)} bougies"]
+    if not found: return "\n".join(lines) + "\nAucun FVG trouvé."
+    
     for fv in reversed(found[-10:]):
         i = fv["i"]
+        swept = check_sweep(cs, i, liq_pools, d)
         bot, top = to_real(fv["bot"], fv["top"], d)
-        stt = state_from(cs, fm, i, fv["bot"], fv["top"])
-        z = next((z for z in st["zones"].values() if z["sym"] == sym and z["tf"] == tf and z["kind"] == "FVG" and z["dir"] == d and z["t"] == cs[i]["t"]), None)
-        if fv["top"] - fv["bot"] < min_gap: why = "❌ trop petit"
-        elif i < first: why = "❌ hors fenêtre"
-        elif z: why = f"✅ suivi #{z['id']}" + (" (ignoré)" if z.get("ignored") else "")
-        else: why = "⏳ pas parmi les plus proches"
-        lines.append(f"• {ddmm(cs[i]['t'])} {hhmm(cs[i]['t'])} · {fmt_p(bot)}–{fmt_p(top)} · {stt} · {why}")
-    return "\n".join(lines) if found else lines[0] + "\nAucun FVG trouvé."
+        if swept:
+            lines.append(f"• {ddmm(cs[i]['t'])} {hhmm(cs[i]['t'])} · {fmt_p(bot)}–{fmt_p(top)} · ✅ Sweep {swept['type']} à {fmt_p(swept['price'])}")
+        else:
+            lines.append(f"• {ddmm(cs[i]['t'])} {hhmm(cs[i]['t'])} · {fmt_p(bot)}–{fmt_p(top)} · ❌ Pas de sweep de liquidité")
+    return "\n".join(lines)
 
 def process_updates(tg, cfg, st, ups, now, data=None):
     for u in ups:
@@ -784,33 +876,30 @@ def run(mode="", deriv=None, tg=None, now=None):
     approaches = proximity(cfg, st, data, now)
     out = st["outbox"]
     
-    # DÉMARRAGE À FROID : On garde les zones fraîches ET les zones des dernières 48h (même touchées)
     if not st["initialized"]:
-        recent_threshold = now - 2 * 86400 
         for z in st["zones"].values():
-            if z.get("state") == "fraîche" or (z["t"] >= recent_threshold and z.get("state") == "touchée"):
-                pass # On garde
-            else:
+            is_recent = (now - z["t"] <= 2 * 86400)
+            if z.get("state") != "fraîche" and not is_recent:
                 z["ignored"] = True
                 z["state"] = "morte"
                 
-        zs = [z for z in st["zones"].values() if live(st, z)]
-        if not zs: out.append("Aucune zone active (fraîche ou récente de moins de 48h) à surveiller pour le moment.")
+        zs = [z for z in st["zones"].values() if live(st, z, now)]
+        if not zs: out.append("Aucune zone valide (ayant chassé une liquidité) à surveiller pour le moment.")
         else:
-            msg = "📊 Zones actives au démarrage\n\n"
+            msg = "📊 Zones actives (SMC - Liquidité validée)\n\n"
             msg += "\n\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
             msg += "\n\n" + by_market(cfg, st, zs)
             out.append(msg)
         st["initialized"] = True
     else:
-        zs_new = [st["zones"][i] for i in new_ids if live(st, st["zones"][i])]
-        if zs_new: out.append("🆕 Nouvelles zones\n\n" + by_market(cfg, st, zs_new))
+        zs_new = [st["zones"][i] for i in new_ids if live(st, st["zones"][i], now)]
+        if zs_new: out.append("🆕 Nouvelles zones (SMC)\n\n" + by_market(cfg, st, zs_new))
         for zid in touches:
             z = st["zones"].get(zid)
-            if z and live(st, z): out.append(touch_msg(cfg, z, "Le prix est revenu sur la zone."))
+            if z and live(st, z, now): out.append(touch_msg(cfg, z, "Le prix est revenu sur la zone."))
         for zid, reason in alerts:
             z = st["zones"].get(zid)
-            if z and live(st, z): out.append(touch_msg(cfg, z, f"Confirmation : {reason}"))
+            if z and live(st, z, now): out.append(touch_msg(cfg, z, f"Confirmation : {reason}"))
         msg = prealert_digest(cfg, st, approaches, now)
         if msg: out.append(msg)
             
