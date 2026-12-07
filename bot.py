@@ -1,8 +1,6 @@
 # bot.py
 #!/usr/bin/env python3
-"""Bot Telegram : zones OB / FVG (SIBI, BISI) avec logique de Liquidité (Smart Money).
-Seules les zones ayant chassé une liquidité évidente sont conservées.
-"""
+"""Bot Telegram : zones OB / FVG avec logique de Liquidité et Killzones (SMC)."""
 
 import calendar
 import datetime
@@ -31,7 +29,7 @@ KIND_EMOJI = {"SIBI": "🔴", "BISI": "🔵", "OB": "🟣"}
 DIR_WORDS = {"HAUSSIER": "bull", "HAUSSIERE": "bull", "ACHAT": "bull", "BAISSIER": "bear",
              "BAISSIERE": "bear", "VENTE": "bear", "AUTO": "auto"}
 
-# ───────────────────────── Outils ─────────────────────────
+# ───────────────────────── Outils & Temps ─────────────────────────
 def fmt_p(x):
     a = abs(x)
     return f"{x:.2f}" if a >= 100 else (f"{x:.3f}" if a >= 10 else f"{x:.5f}")
@@ -49,6 +47,29 @@ def dt_full(epoch):
 
 def strip_acc(s):
     return "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
+
+def get_session(epoch):
+    """Retourne (nom_session, is_silver_bullet) basé sur l'heure locale."""
+    t = time.gmtime(epoch + TZ_HOURS * 3600)
+    h = t.tm_hour + t.tm_min / 60.0
+    
+    # Asie : 02:00 - 06:00
+    if 2 <= h < 6:
+        return "🌙 Asie", False
+    # Londres : 08:00 - 11:00 (SB: 09:00 - 10:00)
+    if 8 <= h < 11:
+        return "🇬🇧 Londres", (9 <= h < 10)
+    # NY AM : 13:00 - 16:00 (SB: 16:00 - 17:00)
+    if 13 <= h < 16:
+        return "🇺🇸 NY AM", False
+    if 16 <= h < 17:
+        return "🇬🇧 London Close", True  # Le SB de 16h-17h tombe sur la close
+    if 17 <= h < 18:
+        return "🇬🇧 London Close", False
+    # NY PM : 19:30 - 22:00 (SB: 20:00 - 21:00)
+    if 19.5 <= h < 22:
+        return "🇺🇸 NY PM", (20 <= h < 21)
+    return "💤 Hors Killzone", False
 
 def window_candles(tf, cfg):
     return (86400 // GRAN[tf]) * cfg["window_days"]
@@ -165,22 +186,41 @@ def swings(cs, n=2):
         if all(cs[k]["l"] < cs[j]["l"] for j in range(k - n, k + n + 1) if j != k): L.append((k, cs[k]["l"]))
     return H, L
 
-def find_liquidity(cs):
-    """Détecte les pools de liquidité (Equal Highs, Equal Lows, Swing Highs/Lows)."""
+def get_asian_levels(m30_cs):
+    """Calcule l'Asian High et l'Asian Low (02h-06h) pour les derniers jours."""
+    levels = []
+    # On groupe par jour
+    days = {}
+    for c in m30_cs:
+        t = time.gmtime(c["t"] + TZ_HOURS * 3600)
+        day_key = f"{t.tm_year}-{t.tm_mon}-{t.tm_mday}"
+        if 2 <= t.tm_hour < 6:
+            if day_key not in days: days[day_key] = []
+            days[day_key].append(c)
+    
+    for day, candles in days.items():
+        if len(candles) >= 4: # Au moins 2h de bougies
+            ah = max(c["h"] for c in candles)
+            al = min(c["l"] for c in candles)
+            # On utilise le timestamp de la dernière bougie asiatique
+            t_end = candles[-1]["t"]
+            levels.append({"type": "Asian High", "price": ah, "t": t_end, "idx": -1})
+            levels.append({"type": "Asian Low", "price": al, "t": t_end, "idx": -1})
+    return levels
+
+def find_liquidity(cs, m30_cs):
+    """Détecte les pools de liquidité (EQH, EQL, Swing, Asian Levels)."""
     H, L = swings(cs, 2)
     liquidity = []
-    # Equal Highs / Swing Highs
     for i in range(len(H)):
         for j in range(i+1, len(H)):
             k1, h1 = H[i]
             k2, h2 = H[j]
-            # Si l'écart est inférieur à 0.1%, c'est de l'Equal High
             if abs(h1 - h2) / h1 <= 0.001:
                 liquidity.append({"type": "EQH", "price": max(h1, h2), "t": cs[k2]["t"], "idx": k2})
             else:
                 liquidity.append({"type": "SH", "price": h1, "t": cs[k1]["t"], "idx": k1})
                 liquidity.append({"type": "SH", "price": h2, "t": cs[k2]["t"], "idx": k2})
-    # Equal Lows / Swing Lows
     for i in range(len(L)):
         for j in range(i+1, len(L)):
             k1, l1 = L[i]
@@ -190,42 +230,37 @@ def find_liquidity(cs):
             else:
                 liquidity.append({"type": "SL", "price": l1, "t": cs[k1]["t"], "idx": k1})
                 liquidity.append({"type": "SL", "price": l2, "t": cs[k2]["t"], "idx": k2})
-    # Trier par prix pour faciliter la recherche de cibles
+    
+    if m30_cs:
+        liquidity.extend(get_asian_levels(m30_cs))
+        
     return sorted(liquidity, key=lambda x: x["price"])
 
 def check_sweep(cs, fvg_idx, liq_pools, direction):
-    """Vérifie si une liquidité a été chassée avant/pendant la création du FVG."""
-    # On regarde les 3 bougies qui précèdent ou forment le FVG
     start_idx = max(0, fvg_idx - 3)
     for c_idx in range(start_idx, fvg_idx + 1):
         c = cs[c_idx]
         for liq in liq_pools:
-            if direction == "bear" and liq["type"] in ("EQH", "SH"):
-                # Pour un SIBI, on cherche un sweep vers le haut
+            if direction == "bear" and liq["type"] in ("EQH", "SH", "Asian High"):
                 if c["h"] > liq["price"] and c["c"] < liq["price"]:
                     return liq
-            elif direction == "bull" and liq["type"] in ("EQL", "SL"):
-                # Pour un BISI, on cherche un sweep vers le bas
+            elif direction == "bull" and liq["type"] in ("EQL", "SL", "Asian Low"):
                 if c["l"] < liq["price"] and c["c"] > liq["price"]:
                     return liq
     return None
 
 def find_target(cs, current_price, liq_pools, direction):
-    """Trouve la prochaine poche de liquidité opposée."""
     targets = []
     if direction == "bear":
-        # Cible vers le bas (EQL, SL)
         for liq in liq_pools:
-            if liq["type"] in ("EQL", "SL") and liq["price"] < current_price:
+            if liq["type"] in ("EQL", "SL", "Asian Low") and liq["price"] < current_price:
                 targets.append(liq)
     else:
-        # Cible vers le haut (EQH, SH)
         for liq in liq_pools:
-            if liq["type"] in ("EQH", "SH") and liq["price"] > current_price:
+            if liq["type"] in ("EQH", "SH", "Asian High") and liq["price"] > current_price:
                 targets.append(liq)
     
     if not targets: return None
-    # Prendre la cible la plus proche
     return sorted(targets, key=lambda x: abs(x["price"] - current_price))[0]
 
 def auto_direction(cs):
@@ -258,27 +293,25 @@ def state_from(cs, fm, k, bot, top):
 def to_real(bot, top, d): return (bot, top) if d == "bear" else (-top, -bot)
 
 # ───────────────────────── Découverte des zones ─────────────────────────
-def discover(cs, fm, tf, cfg, now, since=None):
+def discover(cs, fm, tf, cfg, now, m30_data, since=None):
     if len(cs) < 20: return []
     price = (fm or cs[-1])["c"]
     min_gap = cfg["gap_atr"] * atr(cs)
     first = len(cs) - window_candles(tf, cfg)
-    liq_pools = find_liquidity(cs)
+    liq_pools = find_liquidity(cs, m30_data[0] if m30_data else None)
     
     def near(lo, hi): return 0.0 if lo <= price <= hi else min(abs(lo - price), abs(hi - price))
     cands = []
     bears, bulls = fvgs(cs, "bear"), fvgs(cs, "bull")
     
-    # FVG BAISSIERS
-    good = [f for f in bears if f["top"] - f["bot"] >= min_gap and f["i"] >= first]
-    good.sort(key=lambda f: near(f["bot"], f["top"]))
-    for f in good[:cfg["nearest"]]:
-        i = f["i"]
-        swept = check_sweep(cs, i, liq_pools, "bear")
-        if not swept: continue # 🟢 FILTRE STRICT : Doit avoir chassé une liquidité
+    for f in bears:
+        if f["top"] - f["bot"] < min_gap or f["i"] < first: continue
+        swept = check_sweep(cs, f["i"], liq_pools, "bear")
+        if not swept: continue
         
         target = find_target(cs, f["bot"], liq_pools, "bear")
         
+        i = f["i"]
         s = i - 1
         while s - 1 >= 0 and red(cs[s - 1]): s -= 1
         idx, k = [], s - 1
@@ -287,8 +320,9 @@ def discover(cs, fm, tf, cfg, now, since=None):
         start = idx[0] if idx else max(0, s - 1)
         legtop = max(c["h"] for c in cs[start:i + 1])
         
+        session, is_sb = get_session(cs[i]["t"])
         cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legtop, 
-                          swept=swept, target=target))
+                          swept=swept, target=target, session=session, is_sb=is_sb))
                           
         valid = [k for k in idx if body(cs[k]) >= wicks(cs[k])]
         if valid:
@@ -296,18 +330,16 @@ def discover(cs, fm, tf, cfg, now, since=None):
             ob_top = max(max(cs[k]["o"], cs[k]["c"]) for k in valid)
             if bool(ob_bot <= f["top"] and ob_top >= f["bot"]):
                 cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legtop, has_fvg=True,
-                                  swept=swept, target=target))
+                                  swept=swept, target=target, session=session, is_sb=is_sb))
 
-    # FVG HAUSSIERS
-    good_bulls = [f for f in bulls if f["top"] - f["bot"] >= min_gap and f["i"] >= first]
-    good_bulls.sort(key=lambda f: near(f["bot"], f["top"]))
-    for f in good_bulls[:cfg["nearest"]]:
-        i = f["i"]
-        swept = check_sweep(cs, i, liq_pools, "bull")
+    for f in bulls:
+        if f["top"] - f["bot"] < min_gap or f["i"] < first: continue
+        swept = check_sweep(cs, f["i"], liq_pools, "bull")
         if not swept: continue
         
         target = find_target(cs, f["top"], liq_pools, "bull")
         
+        i = f["i"]
         s = i - 1
         while s - 1 >= 0 and green(cs[s - 1]): s -= 1
         idx, k = [], s - 1
@@ -316,8 +348,9 @@ def discover(cs, fm, tf, cfg, now, since=None):
         start = idx[0] if idx else max(0, s - 1)
         legbot = min(c["l"] for c in cs[start:i + 1])
         
+        session, is_sb = get_session(cs[i]["t"])
         cands.append(dict(kind="FVG", bot=f["bot"], top=f["top"], t=cs[i]["t"], ti=cs[i]["t"], start=legbot,
-                          swept=swept, target=target))
+                          swept=swept, target=target, session=session, is_sb=is_sb))
                           
         valid = [k for k in idx if body(cs[k]) >= wicks(cs[k])]
         if valid:
@@ -325,7 +358,7 @@ def discover(cs, fm, tf, cfg, now, since=None):
             ob_top = max(max(cs[k]["o"], cs[k]["c"]) for k in valid)
             if bool(ob_bot <= f["top"] and ob_top >= f["bot"]):
                 cands.append(dict(kind="OB", bot=ob_bot, top=ob_top, t=cs[valid[0]]["t"], ti=cs[i]["t"], start=legbot, has_fvg=True,
-                                  swept=swept, target=target))
+                                  swept=swept, target=target, session=session, is_sb=is_sb))
     return cands
 
 def refresh(z, closed, fm):
@@ -434,11 +467,12 @@ def analyse(cfg, st, data, now):
         b = st["bias"].get(sym, {})
         if not b.get("dir"): continue
         d = b["dir"]
+        m30_data = data.get(sym, {}).get("M30")
         for tf in TFS:
             closed, fm = data[sym][tf]
             cs = closed if d == "bear" else mirror(closed)
             f = fm if (fm is None or d == "bear") else mirror([fm])[0]
-            for c in discover(cs, f, tf, cfg, now, since):
+            for c in discover(cs, f, tf, cfg, now, m30_data, since):
                 bot, top = to_real(c["bot"], c["top"], d)
                 rec = dict(c, sym=sym, tf=tf, dir=d, bot=bot, top=top)
                 if "start" in rec: rec["start"] = rec["start"] if d == "bear" else -rec["start"]
@@ -492,9 +526,12 @@ def zone_line(z):
     if "fib50" in z: s += f' · 0.50={fmt_p(z["fib50"])}' + ("✓" if z.get("fib_touched") else "○")
     t = prem_tag(z)
     if t: s += f" · {t}"
+    
+    sess = z.get("session", "💤 Hors Killzone")
+    sb = " 🔫 Silver Bullet" if z.get("is_sb") else ""
+    s += f' · {sess}{sb}'
     s += f' · formée {dt_full(z["t"])} · {state_tag(z)}'
     
-    # 🟢 AJOUT LIQUIDITÉ & CIBLE
     if z.get("swept"):
         s += f'\n💧 Liquidité chassée : {z["swept"]["type"]} à {fmt_p(z["swept"]["price"])}'
     if z.get("target"):
@@ -509,7 +546,7 @@ def by_market(cfg, st, zs, head=""):
             if out: out.extend(["", ""])
             out.append(f'{head}{nm[cur]} — {dir_text(st["bias"].get(cur, {}).get("dir", "bull"))}')
         out.append(zone_line(z))
-        out.append("") # Espace entre les zones
+        out.append("")
     return "\n".join(out).strip()
 
 def touch_msg(cfg, z, reason):
@@ -562,7 +599,6 @@ def prealert_digest(cfg, st, approaches, now):
     return dict(text="\n".join(out), silent=bool(pre(cfg, "prealert_silent")))
 
 # ───────────────────────── Commandes ─────────────────────────
-# [Les fonctions de commandes restent identiques à la version précédente]
 KIND_WORDS = {"FVG": "FVG", "SIBI": "FVG", "BISI": "FVG", "OB": "OB"}
 TOUCHED = ("touchée", "cassée")
 STATE_WORDS = {"TOUCHE": TOUCHED, "TOUCHEE": TOUCHED, "TOUCHES": TOUCHED, "TOUCHES": TOUCHED,
@@ -679,7 +715,7 @@ HELP = ("🤖 Commandes\n"
         "• /desactiver XAUUSD H1 FVG OB → désactive et enregistre une règle\n"
         "• /activer = l'inverse · /regles → affiche l'historique\n"
         "• /diag V50 H1 → explique le suivi d'une zone\n"
-        "Analyse : D1/H4/H1 · Liquidité : EQH/EQL")
+        "Analyse : D1/H4/H1 · Liquidité : EQH/EQL/Asian · Killzones actives")
 
 def parse_args(cfg, text):
     ids, tfs, rest, words = [], [], [], []
@@ -799,7 +835,8 @@ def diag(cfg, st, data, market, tf, now):
     if not d or not dm: return f"{nm} {tf} : données indisponibles."
     closed, fm = dm
     cs = closed if d == "bear" else mirror(closed)
-    liq_pools = find_liquidity(cs)
+    m30_data = data.get(sym, {}).get("M30")
+    liq_pools = find_liquidity(cs, m30_data[0] if m30_data else None)
     found = fvgs(cs, "bear" if d == "bear" else "bull")
     lines = [f"🔍 {nm} {tf} — biais {dir_text(d)} · {len(closed)} bougies"]
     if not found: return "\n".join(lines) + "\nAucun FVG trouvé."
@@ -886,7 +923,7 @@ def run(mode="", deriv=None, tg=None, now=None):
         zs = [z for z in st["zones"].values() if live(st, z, now)]
         if not zs: out.append("Aucune zone valide (ayant chassé une liquidité) à surveiller pour le moment.")
         else:
-            msg = "📊 Zones actives (SMC - Liquidité validée)\n\n"
+            msg = "📊 Zones actives (SMC - Liquidité & Killzones)\n\n"
             msg += "\n\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
             msg += "\n\n" + by_market(cfg, st, zs)
             out.append(msg)
