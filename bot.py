@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """Bot Telegram : zones OB / FVG (SMC) avec liquidité, Killzones et cycle de vie strict.
 
-v5.1 — corrections de bugs & améliorations alignées MSS/SMC :
-  * un seul sens de FVG cherché dans l'espace « miroir » (plus de zones contre le biais) ;
-  * tous les prix de liquidité (swept / cible) sont remis en prix réels ;
-  * pools de liquidité sans look-ahead (confirmation + niveau déjà balayé exclu) ;
-  * sweep valide par mèche OU corps au-delà du niveau (cassure visible, seuil en ATR) ;
-  * EQH / EQL = niveau jamais transpercé entre les touches, tolérance en ATR, sans doublons ;
-  * cycle de vie recalculé sur l'historique : 2 clôtures CONSÉCUTIVES, paires FVG+OB ;
-  * confirmations avec un état indépendant par timeframe ;
-  * proximité : compteurs et pause mis à jour uniquement après envoi effectif ;
-  * calcul de minuit local sécurisé lors des transitions heure d'été/hiver (Paris) ;
-  * sauvegarde d'état après traitement des commandes Telegram + diagnostic MSS/corps.
+v5.3 — confluence, MSS/impulsion, niveaux d'invalidation et dépassement vers liquidité :
+  * score de confluence (/5) calculé sur liquidité balayée, touches multiples, OTE/FVG+OB, MSS/impulsion et absence d'aimant supérieur ;
+  * détection du dépassement au-delà de la zone vers une liquidité supérieure (avec cooldown anti-bruit) ;
+  * affichage du niveau d'invalidation logique (SL zone) et du repère MSS/impulsion dans les zones et alertes ;
+  * sans filtrage restrictif des alertes push.
 """
 
 import calendar
@@ -68,6 +62,7 @@ CONFIG_DEFAULTS = {
     "prealert_max_lines": 8,
     "prealert_silent": False,
     "revisit_cooldown_min": 60,
+    "overshoot_cooldown_min": 90,
     "killzone_mute_bad": True,
 }
 
@@ -120,7 +115,6 @@ def paris_hour(epoch):
     return t.tm_hour + t.tm_min / 60.0
 
 
-# Fenêtres en heure de PARIS. Forex et indices ont des grilles distinctes (vidéo Kill Zones).
 SESSIONS = {
     "forex": [
         ("🌙 Asie", 2, 6),
@@ -398,13 +392,14 @@ SWAP = {
 }
 
 
-def mk_pool(typ, price, tc, t):
+def mk_pool(typ, price, tc, t, touches=1):
     return dict(
         type=typ,
         price=price,
         tc=tc,
         t=t,
         side="h" if typ in HIGH_T else "l",
+        touches=max(1, int(touches)),
         sweep_t=None,
         pen=0.0,
     )
@@ -438,9 +433,10 @@ def swing_pools(cs, gran, n, tol):
             if not attached:
                 clusters.append(dict(ks=[k], price=p, last=k))
         for cl in clusters:
-            typ = ("EQH" if side == "h" else "EQL") if len(cl["ks"]) >= 2 else ("SH" if side == "h" else "SL")
+            t_cnt = len(cl["ks"])
+            typ = ("EQH" if side == "h" else "EQL") if t_cnt >= 2 else ("SH" if side == "h" else "SL")
             kc = min(cl["last"] + n, len(cs) - 1)
-            pools.append(mk_pool(typ, cl["price"], cs[kc]["t"] + gran, cs[cl["last"]]["t"]))
+            pools.append(mk_pool(typ, cl["price"], cs[kc]["t"] + gran, cs[cl["last"]]["t"], touches=t_cnt))
     return pools
 
 
@@ -458,8 +454,8 @@ def asian_pools(m30):
         if len(cl) < 7 or not (last.tm_hour == 5 and last.tm_min == 30):
             continue
         tc = cl[-1]["t"] + GRAN["M30"]
-        pools.append(mk_pool("Asian High", max(c["h"] for c in cl), tc, cl[-1]["t"]))
-        pools.append(mk_pool("Asian Low", min(c["l"] for c in cl), tc, cl[-1]["t"]))
+        pools.append(mk_pool("Asian High", max(c["h"] for c in cl), tc, cl[-1]["t"], touches=1))
+        pools.append(mk_pool("Asian Low", min(c["l"] for c in cl), tc, cl[-1]["t"], touches=1))
     return pools
 
 
@@ -468,13 +464,13 @@ def daily_pools(d1, keep=10):
     pools = []
     for c in d1[-keep:]:
         tc = c["t"] + GRAN["D1"]
-        pools.append(mk_pool("PDH", c["h"], tc, c["t"]))
-        pools.append(mk_pool("PDL", c["l"], tc, c["t"]))
+        pools.append(mk_pool("PDH", c["h"], tc, c["t"], touches=1))
+        pools.append(mk_pool("PDL", c["l"], tc, c["t"], touches=1))
     return pools
 
 
 def mark_swept(cs, pools):
-    """Pour chaque pool : 1re bougie APRÈS sa confirmation qui le perce (le niveau est alors consommé)."""
+    """Pour chaque pool : 1re bougie APRÈS sa confirmation qui le perce (mèche ou corps)."""
     ts = [c["t"] for c in cs]
     for p in pools:
         p["sweep_t"], p["pen"] = None, 0.0
@@ -500,8 +496,15 @@ def find_liquidity(cs, gran, cfg, m30=None, d1=None):
     return sorted(pools, key=lambda p: p["price"])
 
 
+def pool_score(p, min_pen):
+    """Plus de touches = probabilité / attraction plus élevée, à pénétration valide."""
+    touches = p.get("touches", 1)
+    multi_bonus = (touches - 1) * max(min_pen, 1e-9) * 1.5
+    return p["pen"] + multi_bonus
+
+
 def check_sweep(cs, fvg_idx, pools, min_pen, lookback=3):
-    """Un sweep = un HAUT (espace miroir) déjà connu, percé, nettement, juste avant le FVG."""
+    """Un sweep = un HAUT (espace miroir) déjà connu, percé (mèche ou corps), juste avant le FVG."""
     t0, t1 = cs[max(0, fvg_idx - lookback)]["t"], cs[fvg_idx]["t"]
     best = None
     for p in pools:
@@ -509,7 +512,7 @@ def check_sweep(cs, fvg_idx, pools, min_pen, lookback=3):
             continue
         if not (t0 <= p["sweep_t"] <= t1) or p["pen"] < min_pen:
             continue
-        if best is None or p["pen"] > best["pen"]:
+        if best is None or pool_score(p, min_pen) > pool_score(best, min_pen):
             best = p
     return best
 
@@ -521,13 +524,15 @@ def find_target(pools, ref_price, t_form):
         for p in pools
         if p["side"] == "l" and p["price"] < ref_price and p["tc"] <= t_form and p["sweep_t"] is None
     ]
-    return max(c, key=lambda p: p["price"]) if c else None
+    if not c:
+        return None
+    return max(c, key=lambda p: (p.get("touches", 1) >= 2, p["price"]))
 
 
 def pool_real(p, d):
     if p is None:
         return None
-    r = dict(type=p["type"], price=p["price"], t=p["t"])
+    r = dict(type=p["type"], price=p["price"], t=p["t"], touches=p.get("touches", 1))
     if p.get("sweep_t") is not None:
         r["sweep_t"] = p["sweep_t"]
     if d == "bull":
@@ -570,6 +575,18 @@ def zkey(z):
 
 
 # ───────────────────────── Découverte des zones ─────────────────────────
+def has_mss_impulse(cs, idx, pools):
+    """Vérifie si la formation du FVG s'accompagne d'une impulsion franche et d'un swing récent cassé (miroir)."""
+    c2, c3 = cs[idx - 1], cs[idx]
+    imp = body(c2) >= wicks(c2) or body(c3) >= wicks(c3)
+    ref_t = cs[idx]["t"]
+    broke_l = any(
+        p["side"] == "l" and p["tc"] <= ref_t and p["sweep_t"] is not None and p["sweep_t"] <= ref_t
+        for p in pools
+    )
+    return bool(imp and broke_l)
+
+
 def discover(cs, tf, cfg, pools):
     """Cherche UNIQUEMENT dans le sens du biais (espace miroir => toujours des FVG « bear »)."""
     if len(cs) < 20:
@@ -598,6 +615,7 @@ def discover(cs, tf, cfg, pools):
     for f, sw in keep:
         i = f["i"]
         tgt = find_target(pools, f["bot"], cs[i]["t"] + gran)
+        mss_imp = has_mss_impulse(cs, i, pools)
         s = i - 1
         while s - 1 >= 0 and red(cs[s - 1]):
             s -= 1
@@ -619,6 +637,7 @@ def discover(cs, tf, cfg, pools):
             leg_lo=leg_lo,
             swept=sw,
             target=tgt,
+            has_mss_imp=mss_imp,
             paired=False,
         )
         out.append(fvg)
@@ -640,6 +659,7 @@ def discover(cs, tf, cfg, pools):
                 leg_lo=leg_lo,
                 swept=sw,
                 target=tgt,
+                has_mss_imp=mss_imp,
                 paired=True,
             )
         )
@@ -647,11 +667,11 @@ def discover(cs, tf, cfg, pools):
 
 
 def htf_liquidity(z, cache, d, now):
-    """Liquidité non balayée au-delà de la zone sur sa TF ou une TF supérieure."""
+    """Liquidité non balayée au-delà de la zone : priorité aux touches multiples (forte attraction)."""
     if z.get("state") == "morte" or z["dir"] != d:
         return None
     ref = z["top"] if d == "bear" else -z["bot"]
-    best = None
+    cands = []
     for tf in TFS:
         if GRAN[tf] < GRAN[z["tf"]]:
             continue
@@ -660,18 +680,34 @@ def htf_liquidity(z, cache, d, now):
                 continue
             if p["type"] not in (("EQH", "EQL") if tf == z["tf"] else ("EQH", "EQL", "SH", "SL")):
                 continue
-            if best is None or p["price"] < best[0]["price"]:
-                best = (p, tf)
-    if not best:
+            cands.append((p, tf))
+    if not cands:
         return None
-    r = pool_real(best[0], d)
-    return dict(type=r["type"], price=r["price"], tf=best[1])
+    multi = [x for x in cands if x[0].get("touches", 1) >= 2]
+    chosen_p, chosen_tf = min(multi or cands, key=lambda x: x[0]["price"])
+    r = pool_real(chosen_p, d)
+    return dict(
+        type=r["type"],
+        price=r["price"],
+        tf=chosen_tf,
+        touches=chosen_p.get("touches", 1),
+    )
 
 
 def build_rec(c, sym, tf, d, grid, cfg):
     """Convertit un candidat (espace miroir) en zone en prix RÉELS, avec fib, session, paire."""
     bot, top = to_real(c["bot"], c["top"], d)
-    rec = dict(kind=c["kind"], sym=sym, tf=tf, dir=d, t=c["t"], ti=c["ti"], bot=bot, top=top)
+    rec = dict(
+        kind=c["kind"],
+        sym=sym,
+        tf=tf,
+        dir=d,
+        t=c["t"],
+        ti=c["ti"],
+        bot=bot,
+        top=top,
+        has_mss_imp=bool(c.get("has_mss_imp")),
+    )
     lo, hi = c["leg_lo"], c["leg_hi"]
     lvl = lambda r: conv(lo + r * (hi - lo), d)
     o1, o2 = lvl(cfg.get("ote_lo", 0.618)), lvl(cfg.get("ote_hi", 0.706))
@@ -807,6 +843,21 @@ def contact_update(z, m30, since):
     return entered
 
 
+def overshoot_update(cfg, z, m30, since, now):
+    """Détecte quand le prix dépasse le côté opposé au sens du biais (vers une liquidité supérieure)."""
+    cl, fm = m30
+    cd_sec = cfg.get("overshoot_cooldown_min", 90) * 60
+    last_os = z.get("last_overshoot_t", 0)
+    for c in cl + ([fm] if fm else []):
+        if c["t"] + GRAN[CONF_TF] <= since:
+            continue
+        crossed = (z["dir"] == "bear" and c["h"] > z["top"]) or (z["dir"] == "bull" and c["l"] < z["bot"])
+        if crossed and now - last_os >= cd_sec:
+            z["last_overshoot_t"] = now
+            return c["t"]
+    return None
+
+
 def register_entry(cfg, z, entered_t, now, touches):
     z["visits"] = z.get("visits", 0) + 1
     if now - z.get("last_alert_t", 0) >= cfg["revisit_cooldown_min"] * 60:
@@ -927,7 +978,7 @@ def live(st, z, now):
 
 
 def analyse(cfg, st, data, now):
-    new_ids, touches, alerts = [], [], []
+    new_ids, touches, alerts, overshoots = [], [], [], []
     since = st["last_run"] or (now - 3600)
 
     for m in cfg["markets"]:
@@ -1012,8 +1063,11 @@ def analyse(cfg, st, data, now):
             entered = contact_update(z, m30, since)
             if entered:
                 register_entry(cfg, z, entered, now, touches)
+            os_t = overshoot_update(cfg, z, m30, since, now)
+            if os_t:
+                overshoots.append((zid, os_t))
         check_confirmations(z, data, alerts)
-    return new_ids, touches, alerts
+    return new_ids, touches, alerts, overshoots
 
 
 # ───────────────────────── Messages & Proximité ─────────────────────────
@@ -1045,6 +1099,32 @@ def prem_tag(z):
     return "⚠ côté défavorable (<0.50)" if p == "defav" else ""
 
 
+def confluence_score(z):
+    """Score de confluence sur 5 points (purement informatif, sans filtrer les alertes push)."""
+    score = 0
+    sw = z.get("swept")
+    if sw:
+        score += 1
+        if sw.get("touches", 1) >= 2:
+            score += 1
+    p = premium(z)
+    if z.get("pair") or p in ("fav", "cheval"):
+        score += 1
+    if z.get("has_mss_imp"):
+        score += 1
+    al = z.get("above_liq")
+    if not (al and al.get("touches", 1) >= 2):
+        score += 1
+    return score
+
+
+def invalidation_level(z):
+    """Niveau d'invalidation logique juste au-delà de la zone."""
+    span = max(z["top"] - z["bot"], 1e-6)
+    pad = 0.1 * span
+    return (z["top"] + pad) if z["dir"] == "bear" else (z["bot"] - pad)
+
+
 def state_tag(z):
     stt = z.get("state")
     if stt == "morte":
@@ -1057,14 +1137,18 @@ def state_tag(z):
 
 
 def zone_line(z):
-    s = f'{KIND_EMOJI[label(z)]} {label(z)} {z["tf"]} #{z["id"]} : {fmt_p(z["bot"])}–{fmt_p(z["top"])}'
+    sc = confluence_score(z)
+    s = f'{KIND_EMOJI[label(z)]} {label(z)} {z["tf"]} #{z["id"]} : {fmt_p(z["bot"])}–{fmt_p(z["top"])} · ⭐ {sc}/5'
     if "fib50" in z:
         s += f' · 0.50={fmt_p(z["fib50"])}' + ("✓" if z.get("fib_touched") else "○")
     if z.get("ote"):
         s += f' · OTE {fmt_p(z["ote"][0])}–{fmt_p(z["ote"][1])}'
+    s += f' · SL {fmt_p(invalidation_level(z))}'
     t = prem_tag(z)
     if t:
         s += f" · {t}"
+    if z.get("has_mss_imp"):
+        s += " · ⚡ MSS/impulsion"
     sb = " 🔫 Silver Bullet" if z.get("is_sb") else ""
     s += f' · {z.get("session", "—")}{sb}'
     s += f' · formée {dt_full(z["t"])} · {state_tag(z)}'
@@ -1072,16 +1156,20 @@ def zone_line(z):
         s += " · 🔗 FVG+OB"
     sw, tg = z.get("swept"), z.get("target")
     if sw:
-        s += f'\n💧 Liquidité chassée : {sw["type"]} à {fmt_p(sw["price"])}'
+        tch = sw.get("touches", 1)
+        s += f'\n💧 Liquidité chassée : {sw["type"]} ({tch} touche{"s" if tch > 1 else ""}) à {fmt_p(sw["price"])}'
         if sw.get("sweep_t"):
             s += f' ({dt_full(sw["sweep_t"])})'
     elif z["kind"] == "FVG":
         s += "\n💧 Aucune liquidité balayée juste avant (FVG moins fiable)"
     al = z.get("above_liq")
     if al:
+        tch = al.get("touches", 1)
+        attr = "forte attraction" if tch >= 2 else "liquidité"
         s += (
-            f'\n⚠️ {al["type"]} {al["tf"]} non balayé à {fmt_p(al["price"])} '
-            f'{"au-dessus" if z["dir"] == "bear" else "en dessous"} : le prix peut aller le chercher avant de réagir'
+            f'\n⚠️ {al["type"]} {al["tf"]} ({tch} touche{"s" if tch > 1 else ""} — {attr}) '
+            f'non balayé à {fmt_p(al["price"])} {"au-dessus" if z["dir"] == "bear" else "en dessous"} : '
+            f'le prix peut aller le chercher avant de réagir'
         )
     if tg:
         s += f'\n🎯 Cible (TP) : {tg["type"]} à {fmt_p(tg["price"])}' + (" ✔ déjà atteinte" if tg.get("hit") else "")
@@ -1103,6 +1191,21 @@ def by_market(cfg, st, zs, head=""):
 
 def touch_msg(cfg, z, reason):
     return f"🎯 CONFIRMATION — {names(cfg)[z['sym']]}\n{zone_line(z)}\n{reason}"
+
+
+def overshoot_msg(cfg, z, os_t):
+    al = z.get("above_liq")
+    side_txt = "au-dessus de la zone" if z["dir"] == "bear" else "en dessous de la zone"
+    extra = ""
+    if al:
+        tch = al.get("touches", 1)
+        extra = f"\n🧲 Aimant potentiel : {al['type']} {al['tf']} ({tch} touche{'s' if tch > 1 else ''}) à {fmt_p(al['price'])}"
+    return (
+        f"↗️ DÉPASSEMENT DE ZONE — {names(cfg)[z['sym']]}\n"
+        f"{zone_line(z)}\n"
+        f"Le prix a dépassé le bord {side_txt} ({dt_full(os_t)}) sans 2 clôtures invalidentes : "
+        f"il peut aller chercher une liquidité supérieure avant de revenir.{extra}"
+    )
 
 
 # ───────────────────────── Qualité du moment : Killzone + contexte du jour ─────────────────────────
@@ -1502,7 +1605,7 @@ HELP = (
     "• /attention on|off → alertes d'approche\n"
     "• /desactiver XAUUSD H1 FVG OB → désactive et enregistre une règle\n"
     "• /activer = l'inverse · /regles → affiche l'historique\n"
-    "• /diag V50 H1 → explique la détection d'un marché (sweep, MSS/corps, FVG/OB)\n"
+    "• /diag V50 H1 → explique la détection d'un marché (sweep, touches, MSS/corps, FVG/OB)\n"
     "• /contexte XAUUSD → la fenêtre actuelle est-elle bonne pour entrer ? (Killzone + manipulation du jour)\n"
     "Analyse : D1/H4/H1 · Liquidité : EQH/EQL/Asian/PDH-PDL · Killzones (heure de Paris)\n"
     "Non gérés : H2, M15, IFVG, BPR (seuls D1/H4/H1/M30 et FVG/OB)"
@@ -1732,13 +1835,15 @@ def diag(cfg, st, data, market, tf, now):
         i = fv["i"]
         c2, c3 = cs[i - 1], cs[i]
         disp_ok = body(c2) >= wicks(c2) or body(c3) >= wicks(c3)
+        mss_ok = has_mss_impulse(cs, i, pools)
         sw = check_sweep(cs, i, pools, min_pen, cfg.get("sweep_lookback", 3))
         bot, top = to_real(fv["bot"], fv["top"], d)
-        imp_tag = "corps/impulsion nette" if disp_ok else "impulsion modérée"
+        imp_tag = "MSS + impulsion nette" if mss_ok else ("corps/impulsion nette" if disp_ok else "impulsion modérée")
         head = f"• {dt_full(cs[i]['t'])} · {fmt_p(bot)}–{fmt_p(top)} ({imp_tag})"
         if sw:
             r = pool_real(sw, d)
-            lines.append(f"{head} · ✅ Sweep {r['type']} à {fmt_p(r['price'])}")
+            tch = r.get("touches", 1)
+            lines.append(f"{head} · ✅ Sweep {r['type']} ({tch} touche{'s' if tch > 1 else ''}) à {fmt_p(r['price'])}")
         else:
             lines.append(f"{head} · ⚠️ Pas de sweep (FVG gardé, OB refusé)")
     return "\n".join(lines)
@@ -1839,7 +1944,7 @@ def run(mode="", deriv=None, tg=None, now=None):
         ups = []
     process_updates(tg, cfg, st, ups, now, data)
 
-    new_ids, touches, alerts = analyse(cfg, st, data, now)
+    new_ids, touches, alerts, overshoots = analyse(cfg, st, data, now)
     approaches = proximity(cfg, st, data, now)
     out = st["outbox"]
 
@@ -1878,6 +1983,11 @@ def run(mode="", deriv=None, tg=None, now=None):
                         [q["level"]],
                     )
                 )
+        for zid, os_t in overshoots:
+            z = st["zones"].get(zid)
+            if z and live(st, z, now):
+                q = quality(z, os_t)
+                out.append(qitem(cfg, overshoot_msg(cfg, z, os_t) + "\n" + "\n".join(q["lines"]), [q["level"]]))
         if alerts:
             by = {}
             for zid, reason in alerts:
