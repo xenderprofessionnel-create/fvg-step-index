@@ -30,6 +30,9 @@
   "eq_tol_atr": 0.1,
   "liq_swing_n": 3,
   "ob_fvg_overlap": true,
+  "ob_requires_sweep": true,
+  "fvg_requires_sweep": false,
+  "fvg_no_sweep_max": 3,
   "ote_lo": 0.618,
   "ote_hi": 0.706,
   "silver_bullet_grids": ["indices"],
@@ -39,5 +42,6 @@
   "prealert_gap_min": 30,
   "prealert_max_lines": 8,
   "prealert_silent": false,
-  "revisit_cooldown_min": 60
+  "revisit_cooldown_min": 60,
+  "killzone_mute_bad": true
 }
