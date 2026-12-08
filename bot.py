@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Bot Telegram : zones OB / FVG (SMC) avec liquidité, Killzones et cycle de vie strict.
 
-v5.7 — intégration absorption/HRLR, inversion de polarité & refonte du parseur langage naturel :
-  * détection de l'absorption / rejet par longues mèches et petits corps (HRLR vs impulsion franche) ;
-  * suivi de polarité sur les zones récemment cassées (support <-> résistance / breaker) ;
-  * correction complète du parseur NLP : phrases multi-clauses, questions sur le biais, noms d'indices chiffrés (V75, US30…), filtres combinés ;
-  * cohérence du cycle de vie FVG+OB au démarrage, blocage des résurrections zombies et alignement fuseau horaire.
+v5.7.2 — confirmations de bougies (avalement, marteau/rejet, OTE/0.50, impulsion) & corrections :
+  * détection des bougies d'avalement (engulfing), marteau / étoile filante et réactions OTE/0.50 ;
+  * correction de analyze_price_behavior (impulsion non bloquée par un petit corps voisin) ;
+  * isolation de l'état de confirmation par TF et déduplication des signaux de bougie.
 """
 
 import calendar
@@ -246,6 +245,21 @@ def load_state():
     return st
 
 
+def prune_old_dead_zones(st, now, max_age_days=60):
+    """Purge uniquement les zones mortes anciennes non référencées par une paire active."""
+    active_pairs = {
+        z.get("pair")
+        for z in st["zones"].values()
+        if z.get("pair") and z.get("state") != "morte"
+    }
+    cutoff = now - max_age_days * 86400
+    for zid in list(st["zones"].keys()):
+        z = st["zones"][zid]
+        if z.get("state") == "morte" and z.get("t", 0) < cutoff:
+            if not z.get("pair") or z.get("pair") not in active_pairs:
+                del st["zones"][zid]
+
+
 def save_state(st):
     with open(STATE_FILE, "w", encoding="utf-8") as fh:
         json.dump(
@@ -360,7 +374,7 @@ class Telegram:
             pass
 
 
-# ───────────────────────── Bougies ─────────────────────────
+# ───────────────────────── Bougies & Confirmations ─────────────────────────
 def mirror(cs):
     return [dict(t=c["t"], o=-c["o"], h=-c["l"], l=-c["h"], c=-c["c"]) for c in cs]
 
@@ -417,6 +431,79 @@ def conv(p, d):
 
 def to_real(bot, top, d):
     return (bot, top) if d == "bear" else (-top, -bot)
+
+
+def is_hammer_or_pinbar(c, direction):
+    """Détecte un marteau (bull) ou une étoile filante / rejet (bear) sur une bougie réelle."""
+    rng = c["h"] - c["l"]
+    if rng <= 0:
+        return False
+    b = body(c)
+    body_ratio = b / rng
+    if direction == "bull":
+        lw = lower_wick(c)
+        uw = upper_wick(c)
+        return (
+            lw >= 0.55 * rng
+            and body_ratio <= 0.35
+            and uw <= 0.25 * rng
+            and c["c"] >= c["l"] + 0.55 * rng
+        )
+    uw = upper_wick(c)
+    lw = lower_wick(c)
+    return (
+        uw >= 0.55 * rng
+        and body_ratio <= 0.35
+        and lw <= 0.25 * rng
+        and c["c"] <= c["h"] - 0.55 * rng
+    )
+
+
+def is_engulfing(prev_c, curr_c, direction):
+    """Détecte une bougie qui avale la précédente (engulfing) dans le sens du biais."""
+    if not prev_c or not curr_c:
+        return False
+    prev_lo, prev_hi = min(prev_c["o"], prev_c["c"]), max(prev_c["o"], prev_c["c"])
+    curr_lo, curr_hi = min(curr_c["o"], curr_c["c"]), max(curr_c["o"], curr_c["c"])
+    if direction == "bull":
+        return (
+            red(prev_c)
+            and green(curr_c)
+            and curr_lo <= prev_lo
+            and curr_hi >= prev_hi
+            and body(curr_c) > body(prev_c)
+        )
+    return (
+        green(prev_c)
+        and red(curr_c)
+        and curr_hi >= prev_hi
+        and curr_lo <= prev_lo
+        and body(curr_c) > body(prev_c)
+    )
+
+
+def candle_signals(z, prev_c, curr_c, tf):
+    """Indices de confirmation de bougie lorsque le prix touche ou clôture sur la zone."""
+    if not hit_zone(z, curr_c):
+        return []
+    d = z["dir"]
+    sigs = []
+    if is_engulfing(prev_c, curr_c, d):
+        sigs.append(f"bougie qui avale ({tf})")
+    if is_hammer_or_pinbar(curr_c, d):
+        sigs.append(("marteau" if d == "bull" else "étoile filante / rejet") + f" ({tf})")
+    b = body(curr_c)
+    w = wicks(curr_c)
+    if b > w and ((d == "bull" and green(curr_c)) or (d == "bear" and red(curr_c))):
+        sigs.append(f"impulsion franche ({tf})")
+    ote = z.get("ote")
+    if ote and ote[0] <= curr_c["h"] and curr_c["l"] <= ote[1]:
+        sigs.append(f"réaction en OTE ({tf})")
+    elif z.get("fib50") is not None:
+        span = max(z["top"] - z["bot"], 1e-9)
+        if abs(curr_c["c"] - z["fib50"]) <= 0.15 * span:
+            sigs.append(f"réaction sur 0.50 ({tf})")
+    return sigs
 
 
 # ───────────────────────── Liquidité ─────────────────────────
@@ -770,19 +857,16 @@ def build_rec(c, sym, tf, d, grid, cfg):
 
 # ───────────────────────── Comportement Price Action (Absorption / HRLR) ─────────────────────────
 def analyze_price_behavior(z, closed):
-    """Analyse le comportement des bougies récentes après le retour sur la zone :
-    - 'absorption_hrlr' : longues mèches contre la zone + petits corps (absorption / montée ou descente lente HRLR) ;
-    - 'displacement' : impulsion franche avec grands corps dans le sens du biais (LRLR) ;
-    - None : comportement standard.
-    """
+    """Analyse le comportement des bougies récentes après le retour sur la zone (prix réels)."""
     post = [c for c in closed if c["t"] > z["ti"]]
-    if len(post) < 3:
+    if len(post) < 2:
         return None
     recent = post[-6:]
     in_zone = [c for c in recent if hit_zone(z, c)]
     if len(in_zone) < 2:
         return None
-    rejection_wick = (upper_wick if z["dir"] == "bear" else lower_wick)
+    rejection_wick = lower_wick if z["dir"] == "bull" else upper_wick
+    good_candle = green if z["dir"] == "bull" else red
     wick_rej_count = 0
     small_body_count = 0
     disp_count = 0
@@ -795,11 +879,11 @@ def analyze_price_behavior(z, closed):
             small_body_count += 1
         if rw > b and rw >= 0.45 * rng:
             wick_rej_count += 1
-        if b > w and ((z["dir"] == "bear" and red(c)) or (z["dir"] == "bull" and green(c))):
+        if b > w and good_candle(c):
             disp_count += 1
     if wick_rej_count >= 2 and small_body_count >= 2:
         return "absorption_hrlr"
-    if disp_count >= 2 and small_body_count == 0:
+    if disp_count >= 2:
         return "displacement"
     return None
 
@@ -947,47 +1031,64 @@ def register_entry(cfg, z, entered_t, now, touches):
         touches.append(str(z["id"]))
 
 
+def _default_tf_conf(z, closed):
+    return dict(
+        cur=closed[-1]["t"] if closed else 0,
+        first=None,
+        inside=False,
+        done=False,
+        touched=z.get("state") != "fraîche",
+        hrlr_warned=False,
+        seen_sigs=[],
+    )
+
+
 def init_conf(z, data):
     """Chaque timeframe de confirmation a son propre état et son propre curseur (on part du présent)."""
     z["conf"] = {}
     for tf in conf_tfs(z["tf"]):
         dm = data.get(z["sym"], {}).get(tf)
         closed = dm[0] if dm else []
-        z["conf"][tf] = dict(
-            cur=closed[-1]["t"] if closed else 0,
-            first=None,
-            inside=False,
-            done=False,
-            touched=z.get("state") != "fraîche",
-            hrlr_warned=False,
-        )
+        z["conf"][tf] = _default_tf_conf(z, closed)
 
 
 def check_confirmations(z, data, alerts):
-    """Alertes de clôture, par timeframe, dans l'ordre chronologique."""
+    """Alertes de clôture et signaux de bougies, par timeframe, dans l'ordre chronologique."""
+    zone_closed = data.get(z["sym"], {}).get(z["tf"], ([], None))[0]
     for tf in conf_tfs(z["tf"]):
         dm = data.get(z["sym"], {}).get(tf)
-        if not dm:
+        if not dm or not dm[0]:
             continue
-        cs_ = z.setdefault("conf", {}).get(tf)
+        ordered = sorted(dm[0], key=lambda x: x["t"])
+        conf_map = z.setdefault("conf", {})
+        cs_ = conf_map.get(tf)
         if cs_ is None:
-            init_conf(z, data)
+            cs_ = _default_tf_conf(z, ordered)
+            conf_map[tf] = cs_
             continue
-        for c in sorted(dm[0], key=lambda x: x["t"]):
+        seen_sigs = set(cs_.get("seen_sigs", []))
+        beh_src = zone_closed or ordered
+        for idx, c in enumerate(ordered):
             if c["t"] <= cs_["cur"]:
                 continue
             cs_["cur"] = c["t"]
+            prev_c = ordered[idx - 1] if idx > 0 else None
             if hit_zone(z, c):
                 cs_["touched"] = True
             if not cs_["touched"]:
                 continue
+            for sig in candle_signals(z, prev_c, c, tf):
+                key_sig = f"{c['t']}|{sig}"
+                if key_sig not in seen_sigs:
+                    seen_sigs.add(key_sig)
+                    alerts.append((str(z["id"]), sig))
             side = classify(z, c["c"])
             if side == "inside":
                 cs_["first"], cs_["done"] = None, False
                 if not cs_["inside"]:
                     alerts.append((str(z["id"]), f"clôture à l'intérieur ({tf})"))
                     cs_["inside"] = True
-                if not cs_.get("hrlr_warned") and analyze_price_behavior(z, dm[0]) == "absorption_hrlr":
+                if not cs_.get("hrlr_warned") and analyze_price_behavior(z, beh_src) == "absorption_hrlr":
                     cs_["hrlr_warned"] = True
                     alerts.append(
                         (
@@ -997,6 +1098,14 @@ def check_confirmations(z, data, alerts):
                     )
             elif side == "sens":
                 cs_["inside"] = False
+                if not cs_.get("hrlr_warned") and analyze_price_behavior(z, beh_src) == "absorption_hrlr":
+                    cs_["hrlr_warned"] = True
+                    alerts.append(
+                        (
+                            str(z["id"]),
+                            f"absorption / longues mèches + petits corps ({tf} — montée/descente lente HRLR, SL large recommandé)",
+                        )
+                    )
                 if cs_["first"] is None:
                     cs_["first"] = c["c"]
                     alerts.append((str(z["id"]), f"1re clôture dans le sens ({tf})"))
@@ -1005,6 +1114,7 @@ def check_confirmations(z, data, alerts):
                     alerts.append((str(z["id"]), f"séquence complète validée ({tf})"))
             else:
                 cs_["inside"], cs_["first"], cs_["done"] = False, None, False
+        cs_["seen_sigs"] = sorted(seen_sigs)[-100:]
 
 
 # ───────────────────────── Règles persistantes ─────────────────────────
@@ -1082,7 +1192,6 @@ def analyse(cfg, st, data, now):
     for zid, z in st["zones"].items():
         if z.get("ignored") or z.get("state") == "morte":
             continue
-        # Évite la résurrection zombie d'une ancienne zone cassée (> 2 jours)
         if z.get("state") == "cassée" and not is_recent(z, now):
             dead[zid] = "ancienne zone cassée expirée"
             continue
@@ -1641,7 +1750,7 @@ def parse_filter(cfg, text, now):
             f["states"] = STATE_WORDS[u]
         elif u in ("DU", "DEPUIS"):
             marker = "from"
-        elif u in ("AU", "JUSQUAU", "JUSQUA", "AVANT", "A"):
+        elif u in ("AU", "JUSQUAU", "JUSQUA", "AVANT"):
             marker = "to"
         elif u == "DEBUT":
             items.append((marker, "debut", 0))
@@ -1661,8 +1770,6 @@ def parse_filter(cfg, text, now):
             except ValueError:
                 f["bad"].append(raw)
             marker = None
-        elif u in FILLER or fuzzy_match_word(u, FILLER, 0.82):
-            pass
         else:
             mk = None
             if i + 1 < len(toks):
@@ -1671,10 +1778,15 @@ def parse_filter(cfg, text, now):
                     mk = alias_map[combined]
                     i += 1
             mk = mk or find_market(cfg, [raw])
-            if not mk:
+            if mk:
+                if mk["symbol"] not in f["markets"]:
+                    f["markets"].append(mk["symbol"])
+            elif u == "A":
+                marker = "to"
+            elif u in FILLER or fuzzy_match_word(u, FILLER, 0.82):
+                pass
+            else:
                 f["bad"].append(raw)
-            elif mk["symbol"] not in f["markets"]:
-                f["markets"].append(mk["symbol"])
         i += 1
     today0 = local_day_start(loc.tm_year, loc.tm_mon, loc.tm_mday)
 
@@ -1844,7 +1956,7 @@ def set_bias(cfg, st, market, value):
 
 
 def extract_zone_ids(cfg, text):
-    """Extrait uniquement les identifiants de zones (#12, zone 12, la 12), sans confondre avec V75, US30 ou 1s."""
+    """Extrait uniquement les identifiants de zones (#12, zone 12, la 12, ignore 12), sans confondre avec V75, US30 ou 1s."""
     alias_tokens = set()
     for m in cfg["markets"]:
         for a in m.get("aliases", []) + [m["name"], m["symbol"], m.get("short", "")]:
@@ -1861,7 +1973,10 @@ def extract_zone_ids(cfg, text):
         if full_tok in alias_tokens:
             continue
         before = strip_acc(text[: m.start()]).lower().rstrip()
-        if re.search(r"\b(zone|zones|id|numero|num|la|le|les|et|,)\s*$", before):
+        if re.search(
+            r"\b(zone|zones|id|numero|num|la|le|les|et|ignore|ignorer|garde|garder|remet|remets|remettre|abandonne|oublie)\s*$|,\s*$",
+            before,
+        ):
             ids.append(num)
     return ids
 
@@ -2313,6 +2428,7 @@ def run(mode="", deriv=None, tg=None, now=None):
             pass
     st = load_state()
     now = int(time.time()) if now is None else now
+    prune_old_dead_zones(st, now)
     tg = tg or Telegram()
     try:
         flush(tg, st)
