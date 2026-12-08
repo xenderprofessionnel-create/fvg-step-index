@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Bot Telegram : zones OB / FVG (SMC) avec liquidité, Killzones et cycle de vie strict.
 
-v5.4 — compréhension en langage naturel, tolérance aux fautes et phrases longues :
-  * détection des intentions et mots-clés dans des phrases longues (avec ou sans '/') ;
-  * tolérance aux fautes d'orthographe / accents / typos via correspondance approchée ;
-  * prise en charge de plusieurs intentions dans une même phrase ;
-  * compatibilité totale avec les commandes slash existantes et la logique SMC/Killzones.
+v5.6 — correctifs issus des tests extrêmes (liquidité, confirmations, cassures & fausses cassures) :
+  * émission garantie de l'alerte « séquence complète validée » avant la mise à mort de la zone ;
+  * gestion nette de la fausse cassure (1 clôture hors zone = cassée -> retour = touchée) vs invalidation (2 clôtures consécutives) ;
+  * exclusion d'Asian High/Low de `check_sweep()` pour éviter les faux balayages M30 sur setups H4/D1 ;
+  * alignement strict de `day_context()` sur l'heure de Paris (02h-06h) ;
+  * compréhension en langage naturel, tolérance aux fautes et phrases longues.
 """
 
 import calendar
@@ -533,11 +534,13 @@ def pool_score(p, min_pen):
 
 
 def check_sweep(cs, fvg_idx, pools, min_pen, lookback=3):
-    """Un sweep = un HAUT (espace miroir) déjà connu, percé (mèche ou corps), juste avant le FVG."""
+    """Un sweep = un HAUT structurel (espace miroir) déjà connu, percé (mèche ou corps), juste avant le FVG."""
     t0, t1 = cs[max(0, fvg_idx - lookback)]["t"], cs[fvg_idx]["t"]
     best = None
     for p in pools:
         if p["side"] != "h" or p["sweep_t"] is None:
+            continue
+        if p["type"] in ("Asian High", "Asian Low"):
             continue
         if not (t0 <= p["sweep_t"] <= t1) or p["pen"] < min_pen:
             continue
@@ -551,7 +554,10 @@ def find_target(pools, ref_price, t_form):
     c = [
         p
         for p in pools
-        if p["side"] == "l" and p["price"] < ref_price and p["tc"] <= t_form and p["sweep_t"] is None
+        if p["side"] == "l"
+        and p["price"] < ref_price
+        and p["tc"] <= t_form
+        and (p["sweep_t"] is None or p["sweep_t"] > t_form)
     ]
     if not c:
         return None
@@ -784,7 +790,8 @@ def refresh_zone(z, closed, fm=None):
     if z.get("state") == "morte":
         return None
     touched, out_streak, first, seq, out_dead, last = False, 0, None, False, False, None
-    fib, tgt = z.get("fib50"), z.get("target")
+    fib = z.get("fib50")
+    tgt = dict(z["target"]) if z.get("target") else None
     fibt = bool(z.get("fib_touched"))
     for c in closed:
         if c["t"] <= z["ti"]:
@@ -825,6 +832,8 @@ def refresh_zone(z, closed, fm=None):
         ):
             fibt = True
     z["fib_touched"] = fibt
+    if tgt is not None:
+        z["target"] = tgt
     dead = None
     if z.get("pair"):
         if z["kind"] == "FVG" and seq:
@@ -1027,7 +1036,6 @@ def analyse(cfg, st, data, now):
             r = refresh_zone(z, dm[0], dm[1])
             if r:
                 dead[zid] = r
-    kill(st, dead)
 
     index = {zkey(z): zid for zid, z in st["zones"].items()}
     created, new_dead, pcache = [], {}, {}
@@ -1062,6 +1070,22 @@ def analyse(cfg, st, data, now):
                 index[key] = zid
                 created.append(zid)
                 st["next_id"] += 1
+
+    done = set(created)
+    for zid, z in st["zones"].items():
+        if zid in done or z.get("ignored") or z.get("state") == "morte":
+            continue
+        m30 = data.get(z["sym"], {}).get(CONF_TF)
+        if m30 and zid not in dead:
+            entered = contact_update(z, m30, since)
+            if entered:
+                register_entry(cfg, z, entered, now, touches)
+            os_t = overshoot_update(cfg, z, m30, since, now)
+            if os_t:
+                overshoots.append((zid, os_t))
+        check_confirmations(z, data, alerts)
+
+    kill(st, dead)
     kill(st, new_dead)
     reapply_rules(st)
     for z in st["zones"].values():
@@ -1083,19 +1107,6 @@ def analyse(cfg, st, data, now):
         else:
             z["state"], z["ignored"], z["dead_reason"] = "morte", True, "déjà touchée avant d'être vue"
 
-    done = set(created)
-    for zid, z in st["zones"].items():
-        if zid in done or z.get("ignored") or z.get("state") == "morte":
-            continue
-        m30 = data.get(z["sym"], {}).get(CONF_TF)
-        if m30:
-            entered = contact_update(z, m30, since)
-            if entered:
-                register_entry(cfg, z, entered, now, touches)
-            os_t = overshoot_update(cfg, z, m30, since, now)
-            if os_t:
-                overshoots.append((zid, os_t))
-        check_confirmations(z, data, alerts)
     return new_ids, touches, alerts, overshoots
 
 
@@ -1269,12 +1280,13 @@ def asian_range(cs, a0, a1):
 
 
 def day_context(cd, d, now):
-    """Contexte du jour (vidéo Kill Zones), en prix réels : la manipulation d'Asie a-t-elle eu lieu dans le bon sens ?"""
+    """Contexte du jour en heure de Paris : la manipulation d'Asie a-t-elle eu lieu dans le bon sens ?"""
     if not cd or not cd[0] or d not in ("bear", "bull"):
         return None
     cs = cd[0] + ([cd[1]] if cd[1] else [])
-    p = time.gmtime(now + TZ_HOURS * 3600)
-    d0 = local_day_start(p.tm_year, p.tm_mon, p.tm_mday)
+    off_now = paris_offset(now)
+    p = time.gmtime(now + off_now * 3600)
+    d0 = calendar.timegm((p.tm_year, p.tm_mon, p.tm_mday, 0, 0, 0)) - off_now * 3600
     a0, a1 = d0 + 2 * 3600, d0 + 6 * 3600
     today = asian_range(cs, a0, a1)
     if now < a1 or not today:
@@ -2245,7 +2257,7 @@ def run(mode="", deriv=None, tg=None, now=None):
             by = {}
             for zid, reason in alerts:
                 z = st["zones"].get(zid)
-                if z and live(st, z, now):
+                if z and (live(st, z, now) or (z.get("state") == "morte" and "séquence complète validée" in reason)):
                     by.setdefault(zid, []).append(reason)
             if by:
                 blocks, lv = [], []
