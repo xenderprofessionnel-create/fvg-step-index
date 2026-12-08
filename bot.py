@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Bot Telegram : zones OB / FVG (SMC) avec liquidité, Killzones et cycle de vie strict.
 
-v5.7.2 — confirmations de bougies (avalement, marteau/rejet, OTE/0.50, impulsion) & corrections :
-  * détection des bougies d'avalement (engulfing), marteau / étoile filante et réactions OTE/0.50 ;
-  * correction de analyze_price_behavior (impulsion non bloquée par un petit corps voisin) ;
-  * isolation de l'état de confirmation par TF et déduplication des signaux de bougie.
+v5.8.0 — intégration des critères de sélection FVG (HugoFX) :
+  * verdict clair sur chaque FVG (✅ BON FVG / 🟡 FVG MOYEN / ❌ MAUVAIS FVG) ;
+  * priorité aux FVG frais (jamais touchés) alignés au biais et en zone Discount/Premium (0.50) ;
+  * pénalisation explicite des zones déjà touchées ou mal placées (contre-zone 0.50).
 """
 
 import calendar
@@ -1306,23 +1306,67 @@ def prem_tag(z):
     return "⚠ côté défavorable (<0.50)" if p == "defav" else ""
 
 
+def fvg_evaluation(z):
+    """Évalue clairement si un FVG/OB est BON, MOYEN ou MAUVAIS selon les critères HugoFX + SMC."""
+    visits = z.get("visits", 0)
+    is_fresh = z.get("state") == "fraîche" and visits == 0
+    p = premium(z)
+    has_sweep = bool(z.get("swept"))
+    has_imp = bool(z.get("has_mss_imp"))
+    reasons = []
+
+    if is_fresh:
+        reasons.append("1re touche (jamais touché)")
+    else:
+        reasons.append(f"déjà touché {max(1, visits)}× (moins fiable)")
+
+    if p == "fav":
+        reasons.append("Discount (bull)" if z["dir"] == "bull" else "Premium (bear)")
+    elif p == "cheval":
+        reasons.append("à cheval sur 0.50")
+    elif p == "defav":
+        reasons.append("mauvaise zone (Premium pour bull / Discount pour bear)")
+
+    if has_sweep:
+        reasons.append("liquidité balayée")
+    elif has_imp:
+        reasons.append("impulsion/MSS")
+
+    if not is_fresh or p == "defav":
+        if not is_fresh and p == "defav":
+            verdict = "❌ MAUVAIS FVG (déjà touché + zone défavorable)"
+        elif p == "defav":
+            verdict = "❌ MAUVAIS FVG (mauvaise zone vs 0.50 — faible R:R)"
+        else:
+            verdict = "🟡 FVG MOYEN (déjà touché — privilégier la 1re touche)"
+    elif p == "fav" and (has_sweep or has_imp or z.get("pair")):
+        verdict = "✅ BON FVG (frais + bonne zone + structure)"
+    elif p == "fav":
+        verdict = "✅ BON FVG (frais + bonne zone)"
+    else:
+        verdict = "🟡 FVG MOYEN (frais, à surveiller)"
+
+    return verdict, reasons
+
+
 def confluence_score(z):
     """Score de confluence sur 5 points (purement informatif, sans filtrer les alertes push)."""
     score = 0
-    sw = z.get("swept")
-    if sw:
+    if z.get("state") == "fraîche" and z.get("visits", 0) == 0:
         score += 1
-        if sw.get("touches", 1) >= 2:
-            score += 1
+    if z.get("swept"):
+        score += 1
     p = premium(z)
-    if z.get("pair") or p in ("fav", "cheval"):
+    if z.get("pair") or p == "fav":
         score += 1
+    elif p == "cheval":
+        score += 0.5
     if z.get("has_mss_imp"):
         score += 1
     al = z.get("above_liq")
     if not (al and al.get("touches", 1) >= 2):
         score += 1
-    return score
+    return round(score, 1)
 
 
 def invalidation_level(z):
@@ -1345,7 +1389,9 @@ def state_tag(z):
 
 def zone_line(z):
     sc = confluence_score(z)
-    s = f'{KIND_EMOJI[label(z)]} {label(z)} {z["tf"]} #{z["id"]} : {fmt_p(z["bot"])}–{fmt_p(z["top"])} · ⭐ {sc}/5'
+    verdict, reasons = fvg_evaluation(z)
+    s = f'{KIND_EMOJI[label(z)]} {label(z)} {z["tf"]} #{z["id"]} : {fmt_p(z["bot"])}–{fmt_p(z["top"])} · {verdict} · ⭐ {sc}/5'
+    s += f"\n   ↳ Critères : {' | '.join(reasons)}"
     if "fib50" in z:
         s += f' · 0.50={fmt_p(z["fib50"])}' + ("✓" if z.get("fib_touched") else "○")
     if z.get("ote"):
@@ -1872,7 +1918,7 @@ def bulk_command(cfg, st, text, now, disable):
 
 HELP = (
     "💬 Parle-moi naturellement (pas besoin de '/' ni d'une orthographe parfaite) !\n"
-    "• « Montre moi les zones sur XAUUSD » ou « XAUUSD » → zones actives\n"
+    "• « Montre moi les zones sur XAUUSD » ou « XAUUSD » → zones actives (avec verdict BON / MOYEN / MAUVAIS FVG)\n"
     "• « Mets le V75 en baissier » / « XAUUSD haussier » / « repasse l'or en auto » → biais\n"
     "• « Quel est le contexte / la killzone sur l'or ? » → fenêtre & manipulation du jour\n"
     "• « Diagnostique le V50 en H1 » → sweep, touches, MSS/impulsion, absorption/HRLR, FVG/OB\n"
