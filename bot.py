@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Bot Telegram : zones OB / FVG (SMC) avec liquidité, Killzones et cycle de vie strict.
 
-v5.6 — correctifs issus des tests extrêmes (liquidité, confirmations, cassures & fausses cassures) :
-  * émission garantie de l'alerte « séquence complète validée » avant la mise à mort de la zone ;
-  * gestion nette de la fausse cassure (1 clôture hors zone = cassée -> retour = touchée) vs invalidation (2 clôtures consécutives) ;
-  * exclusion d'Asian High/Low de `check_sweep()` pour éviter les faux balayages M30 sur setups H4/D1 ;
-  * alignement strict de `day_context()` sur l'heure de Paris (02h-06h) ;
-  * compréhension en langage naturel, tolérance aux fautes et phrases longues.
+v5.7 — intégration absorption/HRLR, inversion de polarité & refonte du parseur langage naturel :
+  * détection de l'absorption / rejet par longues mèches et petits corps (HRLR vs impulsion franche) ;
+  * suivi de polarité sur les zones récemment cassées (support <-> résistance / breaker) ;
+  * correction complète du parseur NLP : phrases multi-clauses, questions sur le biais, noms d'indices chiffrés (V75, US30…), filtres combinés ;
+  * cohérence du cycle de vie FVG+OB au démarrage, blocage des résurrections zombies et alignement fuseau horaire.
 """
 
 import calendar
@@ -372,6 +371,14 @@ def body(c):
 
 def wicks(c):
     return (c["h"] - max(c["o"], c["c"])) + (min(c["o"], c["c"]) - c["l"])
+
+
+def lower_wick(c):
+    return min(c["o"], c["c"]) - c["l"]
+
+
+def upper_wick(c):
+    return c["h"] - max(c["o"], c["c"])
 
 
 def red(c):
@@ -761,6 +768,42 @@ def build_rec(c, sym, tf, d, grid, cfg):
     return rec
 
 
+# ───────────────────────── Comportement Price Action (Absorption / HRLR) ─────────────────────────
+def analyze_price_behavior(z, closed):
+    """Analyse le comportement des bougies récentes après le retour sur la zone :
+    - 'absorption_hrlr' : longues mèches contre la zone + petits corps (absorption / montée ou descente lente HRLR) ;
+    - 'displacement' : impulsion franche avec grands corps dans le sens du biais (LRLR) ;
+    - None : comportement standard.
+    """
+    post = [c for c in closed if c["t"] > z["ti"]]
+    if len(post) < 3:
+        return None
+    recent = post[-6:]
+    in_zone = [c for c in recent if hit_zone(z, c)]
+    if len(in_zone) < 2:
+        return None
+    rejection_wick = (upper_wick if z["dir"] == "bear" else lower_wick)
+    wick_rej_count = 0
+    small_body_count = 0
+    disp_count = 0
+    for c in in_zone:
+        b = body(c)
+        w = wicks(c)
+        rw = rejection_wick(c)
+        rng = max(c["h"] - c["l"], 1e-9)
+        if b / rng <= 0.42:
+            small_body_count += 1
+        if rw > b and rw >= 0.45 * rng:
+            wick_rej_count += 1
+        if b > w and ((z["dir"] == "bear" and red(c)) or (z["dir"] == "bull" and green(c))):
+            disp_count += 1
+    if wick_rej_count >= 2 and small_body_count >= 2:
+        return "absorption_hrlr"
+    if disp_count >= 2 and small_body_count == 0:
+        return "displacement"
+    return None
+
+
 # ───────────────────────── Cycle de vie ─────────────────────────
 def classify(z, price):
     """Position d'une clôture : 'out' (hors zone CONTRE le biais), 'sens' (au-delà dans le sens du biais), 'inside'."""
@@ -849,6 +892,7 @@ def refresh_zone(z, closed, fm=None):
     z["state"] = "fraîche" if not touched else ("cassée" if last == "out" else "touchée")
     if z["state"] == "touchée" and not z.get("visits"):
         z["visits"] = 1
+    z["behavior"] = analyze_price_behavior(z, closed) if touched else None
     return None
 
 
@@ -915,6 +959,7 @@ def init_conf(z, data):
             inside=False,
             done=False,
             touched=z.get("state") != "fraîche",
+            hrlr_warned=False,
         )
 
 
@@ -942,6 +987,14 @@ def check_confirmations(z, data, alerts):
                 if not cs_["inside"]:
                     alerts.append((str(z["id"]), f"clôture à l'intérieur ({tf})"))
                     cs_["inside"] = True
+                if not cs_.get("hrlr_warned") and analyze_price_behavior(z, dm[0]) == "absorption_hrlr":
+                    cs_["hrlr_warned"] = True
+                    alerts.append(
+                        (
+                            str(z["id"]),
+                            f"absorption / longues mèches + petits corps ({tf} — montée/descente lente HRLR, SL large recommandé)",
+                        )
+                    )
             elif side == "sens":
                 cs_["inside"] = False
                 if cs_["first"] is None:
@@ -992,9 +1045,7 @@ def direction_of(cfg, st, sym, dm):
 
 
 def local_day_start(y, m, d):
-    noon_utc = calendar.timegm((y, m, d, 12, 0, 0))
-    off = paris_offset(noon_utc)
-    return calendar.timegm((y, m, d, 0, 0, 0)) - off * 3600
+    return calendar.timegm((y, m, d, 0, 0, 0)) - int(round(TZ_HOURS * 3600))
 
 
 def recent_cutoff(now):
@@ -1030,6 +1081,10 @@ def analyse(cfg, st, data, now):
     dead = {}
     for zid, z in st["zones"].items():
         if z.get("ignored") or z.get("state") == "morte":
+            continue
+        # Évite la résurrection zombie d'une ancienne zone cassée (> 2 jours)
+        if z.get("state") == "cassée" and not is_recent(z, now):
+            dead[zid] = "ancienne zone cassée expirée"
             continue
         dm = data.get(z["sym"], {}).get(z["tf"])
         if dm:
@@ -1093,6 +1148,7 @@ def analyse(cfg, st, data, now):
         if d and (z["sym"], z["tf"]) in pcache:
             z["above_liq"] = htf_liquidity(z, pcache, d, now)
 
+    stale_dead = {}
     for zid in created:
         z = st["zones"][zid]
         if z.get("ignored") or z.get("state") == "morte":
@@ -1105,7 +1161,9 @@ def analyse(cfg, st, data, now):
             else:
                 new_ids.append(zid)
         else:
-            z["state"], z["ignored"], z["dead_reason"] = "morte", True, "déjà touchée avant d'être vue"
+            stale_dead[zid] = "déjà touchée avant d'être vue"
+    if stale_dead:
+        kill(st, stale_dead)
 
     return new_ids, touches, alerts, overshoots
 
@@ -1170,7 +1228,7 @@ def state_tag(z):
     if stt == "morte":
         return "☠️ morte"
     if stt == "cassée":
-        return "✖ cassée"
+        return "✖ cassée (inversion polarité possible)"
     if stt == "touchée":
         return f"○ touchée {z.get('visits', 1)}×"
     return "● fraîche"
@@ -1189,6 +1247,11 @@ def zone_line(z):
         s += f" · {t}"
     if z.get("has_mss_imp"):
         s += " · ⚡ MSS/impulsion"
+    beh = z.get("behavior")
+    if beh == "absorption_hrlr":
+        s += " · 🕯️ Absorption/HRLR (mèches + petits corps)"
+    elif beh == "displacement":
+        s += " · 🚀 Impulsion franche (LRLR)"
     sb = " 🔫 Silver Bullet" if z.get("is_sb") else ""
     s += f' · {z.get("session", "—")}{sb}'
     s += f' · formée {dt_full(z["t"])} · {state_tag(z)}'
@@ -1487,6 +1550,8 @@ FILLER = {
     "MON", "MA", "MES", "TON", "TA", "TES", "CE", "CET", "CETTE", "CES", "MOI", "JE", "TU",
     "VOIS", "VOIR", "AFFICHE", "AFFICHER", "MONTRE", "MONTRER", "DONNE", "DONNER", "DIS", "DIRE",
     "MET", "METS", "METTRE", "PASSE", "PASSER", "FAIS", "FAIRE", "EXPLIQUE", "EXPLIQUER",
+    "ABANDONNE", "ABANDONNER", "OUBLIE", "OUBLIER", "BLOC", "BLOQUE", "BLOQUER", "FILTRE", "FILTRER",
+    "AUTORISE", "AUTORISER", "DEBLOQUE", "DEBLOQUER",
 }
 DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$")
 
@@ -1531,13 +1596,15 @@ def find_all_markets_in_text(cfg, text):
     """Détecte un ou plusieurs marchés mentionnés dans une phrase longue."""
     found = []
     seen = set()
+    alias_map = all_market_aliases(cfg)
     toks = [t for t in re.split(r"[\s,;!?]+", text.replace("’", "'")) if t]
     i = 0
     while i < len(toks):
         mk = None
         if i + 1 < len(toks):
-            mk = find_market(cfg, [toks[i], toks[i + 1]])
-            if mk and norm_word(toks[i] + toks[i + 1]) in all_market_aliases(cfg):
+            combined = norm_word(toks[i] + toks[i + 1])
+            if combined in alias_map:
+                mk = alias_map[combined]
                 i += 1
         if not mk:
             mk = find_market(cfg, [toks[i]])
@@ -1555,6 +1622,7 @@ def parse_filter(cfg, text, now):
     loc = time.gmtime(now + TZ_HOURS * 3600)
     tf_cands = set(ALL_TFS) | set(UNSUPPORTED_TF)
     kind_cands = set(KIND_WORDS.keys()) | set(UNSUPPORTED_KIND)
+    alias_map = all_market_aliases(cfg)
     while i < len(toks):
         raw = toks[i]
         u = strip_acc(raw).upper().replace("'", "")
@@ -1598,8 +1666,9 @@ def parse_filter(cfg, text, now):
         else:
             mk = None
             if i + 1 < len(toks):
-                mk = find_market(cfg, [raw, toks[i + 1]])
-                if mk:
+                combined = norm_word(raw + toks[i + 1])
+                if combined in alias_map:
+                    mk = alias_map[combined]
                     i += 1
             mk = mk or find_market(cfg, [raw])
             if not mk:
@@ -1694,7 +1763,7 @@ HELP = (
     "• « Montre moi les zones sur XAUUSD » ou « XAUUSD » → zones actives\n"
     "• « Mets le V75 en baissier » / « XAUUSD haussier » / « repasse l'or en auto » → biais\n"
     "• « Quel est le contexte / la killzone sur l'or ? » → fenêtre & manipulation du jour\n"
-    "• « Diagnostique le V50 en H1 » → sweep, touches, MSS/impulsion, FVG/OB\n"
+    "• « Diagnostique le V50 en H1 » → sweep, touches, MSS/impulsion, absorption/HRLR, FVG/OB\n"
     "• « Ignore les zones 12 et 14 » / « Garde la 12 » / « Zones ignorées »\n"
     "• « Désactive les FVG H1 sur l'or » / « Réactive... » / « Historique des règles »\n"
     "• « Coupe les alertes d'approche » / « Réactive les alertes » / « État des biais »\n"
@@ -1732,31 +1801,35 @@ def bias_command(cfg, text):
 
 
 def extract_bias_intent(cfg, text):
-    """Détecte si l'utilisateur veut changer le biais d'un ou plusieurs marchés dans une phrase."""
+    """Détecte si l'utilisateur veut changer le biais d'un ou plusieurs marchés (en ignorant les questions)."""
+    if "?" in text:
+        return None
     clean = strip_acc(text).lower()
-    has_bias_cue = any(
-        k in clean
-        for k in (
-            "biais", "biaix", "tendance", "sens", "direction", "haussier", "haussiere",
-            "baissier", "baissiere", "achat", "acheter", "vente", "vendre", "long", "short",
-            "auto", "automatique", "mets en", "passe en", "passer en",
+    if re.search(r"\b(est[- ]ce|quel|quelle|pourquoi|comment|si)\b", clean):
+        return None
+    has_action = bool(
+        re.search(
+            r"\b(mets?|met|mettre|passe|passer|change|changer|fixe|fixer|bascule|basculer|repasse|repasser|force|forcer)\b",
+            clean,
         )
     )
-    if not has_bias_cue:
-        return None
+    has_direct_bias = bool(re.search(r"\b(biais|biaix|tendance|sens|direction)\b", clean))
     toks = [t for t in re.split(r"[\s,;!?]+", text) if t]
-    chosen_dir = None
+    found_dirs = []
     for tk in toks:
         dm = fuzzy_match_word(tk, set(DIR_WORDS.keys()), 0.78)
         if dm and dm in DIR_WORDS:
-            chosen_dir = DIR_WORDS[dm]
-            break
-    if not chosen_dir:
+            d_val = DIR_WORDS[dm]
+            if d_val not in found_dirs:
+                found_dirs.append(d_val)
+    if len(found_dirs) != 1:
+        return None
+    if not (has_action or has_direct_bias or len(toks) <= 4):
         return None
     markets = find_all_markets_in_text(cfg, text)
     if not markets:
         return None
-    return markets, chosen_dir
+    return markets, found_dirs[0]
 
 
 def set_bias(cfg, st, market, value):
@@ -1770,12 +1843,31 @@ def set_bias(cfg, st, market, value):
     return f"✅ {nm} : biais {dir_text(value)} (manuel). Tu peux me dire « ignore les {old} sur {nm} » pour abandonner celles de l'ancien sens."
 
 
-def extract_zone_ids(text):
-    return [int(m.lstrip("#")) for m in re.findall(r"#?\d+", text)]
+def extract_zone_ids(cfg, text):
+    """Extrait uniquement les identifiants de zones (#12, zone 12, la 12), sans confondre avec V75, US30 ou 1s."""
+    alias_tokens = set()
+    for m in cfg["markets"]:
+        for a in m.get("aliases", []) + [m["name"], m["symbol"], m.get("short", "")]:
+            for part in re.split(r"[\s_\-]+", strip_acc(str(a)).upper()):
+                if part:
+                    alias_tokens.add(part)
+    ids = []
+    for m in re.finditer(r"(?<![A-Za-z0-9_])#?(\d+)(?![A-Za-z0-9_])", text):
+        full_tok = m.group(0).upper()
+        num = int(m.group(1))
+        if full_tok.startswith("#"):
+            ids.append(num)
+            continue
+        if full_tok in alias_tokens:
+            continue
+        before = strip_acc(text[: m.start()]).lower().rstrip()
+        if re.search(r"\b(zone|zones|id|numero|num|la|le|les|et|,)\s*$", before):
+            ids.append(num)
+    return ids
 
 
 def apply_ignore(cfg, st, text, now):
-    ids = extract_zone_ids(text)
+    ids = extract_zone_ids(cfg, text)
     _, tfs, _, words = parse_args(cfg, text)
     markets = find_all_markets_in_text(cfg, text)
     market = markets[0] if markets else None
@@ -1829,6 +1921,27 @@ def _format_market_zones(cfg, st, market, now, tfs=None):
         + "\n"
         + ("\n".join(zone_line(z) for z in zs) if zs else "Aucune zone active pour ce filtre.")
     )
+
+
+def _split_clauses(text):
+    """Découpe une phrase multi-commandes (ex: 'Désactive X et active Y') en sous-clauses indépendantes."""
+    norm_txt = strip_acc(text)
+    breaks = [0]
+    for m in re.finditer(
+        r"(?i)(?:;|\bet\s+(?=(?:desactiv|activ|reactiv|ignor|gard|mets?|passe|coupe|arrete|montre|affiche|diag)\w*))",
+        norm_txt,
+    ):
+        breaks.append(m.start())
+        sub = norm_txt[m.start() :]
+        adv = 1 if sub.startswith(";") else re.match(r"(?i)et\s+", sub).end()
+        breaks.append(m.start() + adv)
+    breaks.append(len(text))
+    parts = []
+    for k in range(0, len(breaks) - 1, 2):
+        seg = text[breaks[k] : breaks[k + 1]].strip()
+        if seg:
+            parts.append(seg)
+    return parts
 
 
 def handle(tg, cfg, st, text, now, data=None):
@@ -1899,7 +2012,7 @@ def handle(tg, cfg, st, text, now, data=None):
             done = apply_ignore(cfg, st, arg, now)
             tg.send(("🚫 Ignorées : " + ", ".join(f'#{z["id"]}' for z in done[:40])) if done else "Aucune zone trouvée.")
         elif cmd == "/garder":
-            ids = extract_zone_ids(arg)
+            ids = extract_zone_ids(cfg, arg)
             back = [
                 z for z in st["zones"].values() if z.get("ignored") and z.get("state") != "morte" and (not ids or z["id"] in ids)
             ]
@@ -1985,49 +2098,59 @@ def handle(tg, cfg, st, text, now, data=None):
         for mk in b_markets:
             replies.append(set_bias(cfg, st, mk, b_dir))
 
-    # 6. Ignorer / garder des zones précises ou zones ignorées
-    has_zone_id = bool(extract_zone_ids(t))
-    if re.search(r"\b(ignorees?|ignore|ignorer|abandonne|abandonner|oublie|oublier)\b", norm) and not re.search(
-        r"\b(fvg|sibi|bisi|ob|h1|h4|d1|m30)\b", norm
-    ):
-        if re.search(r"\bignorees?\b", norm) and not has_zone_id and not find_all_markets_in_text(cfg, t):
-            zs = [z for z in st["zones"].values() if z.get("ignored") and z.get("state") != "morte"]
-            replies.append("🚫 Zones ignorées\n" + "\n".join(zone_line(z) for z in zs) if zs else "Aucune zone ignorée.")
-        else:
-            done = apply_ignore(cfg, st, t, now)
-            replies.append(
-                ("🚫 Zones ignorées : " + ", ".join(f'#{z["id"]}' for z in done[:40]))
-                if done
-                else "Je n'ai trouvé aucune zone correspondante à ignorer."
-            )
-    elif re.search(r"\b(garde|garder|remet|remets|remettre|recupere|recuperer)\b", norm) and not re.search(
-        r"\b(fvg|sibi|bisi|ob|h1|h4|d1|m30)\b", norm
-    ):
-        ids = extract_zone_ids(t)
-        back = [
-            z
-            for z in st["zones"].values()
-            if z.get("ignored") and z.get("state") != "morte" and (not ids or z["id"] in ids)
-        ]
-        for z in back:
-            set_manual(st, z, "keep", now)
-        replies.append("✅ Zones remises : " + ", ".join(f'#{z["id"]}' for z in back) if back else "Aucune zone à remettre.")
-
-    # 7. Règles de masse (désactiver / activer des critères)
+    # 6. Règles de masse & Ignorer / Garder (support multi-clauses)
     disable_pattern = re.compile(
         r"(?i)\b(ne prete plus attention aux?|desactiv\w*|bloc\w*|filtre|filtrer)\b"
     )
     enable_pattern = re.compile(
         r"(?i)\b(activ\w*|reactiv\w*|autoris\w*|debloc\w*|prete attention aux?)\b"
     )
-    if not replies and (disable_pattern.search(t) or enable_pattern.search(t)):
-        if disable_pattern.search(t) and not enable_pattern.search(t):
-            replies.append(bulk_command(cfg, st, disable_pattern.sub("", t).strip(), now, True))
-        elif enable_pattern.search(t) and not disable_pattern.search(t):
-            replies.append(bulk_command(cfg, st, enable_pattern.sub("", t).strip(), now, False))
+    if not replies:
+        clauses = _split_clauses(t)
+        for cl in clauses:
+            cl_norm = strip_acc(cl).lower()
+            has_zone_id = bool(extract_zone_ids(cfg, cl))
+            has_criteria = bool(re.search(r"\b(fvg|sibi|bisi|ob|h1|h4|d1|m30|touche\w*|casse\w*|fraiche\w*|du|depuis|aujourd)\b", cl_norm))
+            if re.search(r"\b(ignorees?|ignore|ignorer|abandonne|abandonner|oublie|oublier)\b", cl_norm):
+                if re.search(r"\bignorees?\b", cl_norm) and not has_zone_id and not find_all_markets_in_text(cfg, cl) and not has_criteria:
+                    zs = [z for z in st["zones"].values() if z.get("ignored") and z.get("state") != "morte"]
+                    replies.append("🚫 Zones ignorées\n" + "\n".join(zone_line(z) for z in zs) if zs else "Aucune zone ignorée.")
+                elif has_criteria and not has_zone_id:
+                    cleaned = re.sub(r"(?i)\b(ignore|ignorer|abandonne|abandonner|oublie|oublier)\b", "", cl).strip()
+                    replies.append(bulk_command(cfg, st, cleaned, now, True))
+                else:
+                    done = apply_ignore(cfg, st, cl, now)
+                    replies.append(
+                        ("🚫 Zones ignorées : " + ", ".join(f'#{z["id"]}' for z in done[:40]))
+                        if done
+                        else "Je n'ai trouvé aucune zone correspondante à ignorer."
+                    )
+            elif re.search(r"\b(garde|garder|remet|remets|remettre|recupere|recuperer)\b", cl_norm):
+                if has_criteria and not has_zone_id:
+                    cleaned = re.sub(r"(?i)\b(garde|garder|remet|remets|remettre|recupere|recuperer)\b", "", cl).strip()
+                    replies.append(bulk_command(cfg, st, cleaned, now, False))
+                else:
+                    ids = extract_zone_ids(cfg, cl)
+                    mk_list = find_all_markets_in_text(cfg, cl)
+                    mk_syms = {m["symbol"] for m in mk_list}
+                    back = [
+                        z
+                        for z in st["zones"].values()
+                        if z.get("ignored")
+                        and z.get("state") != "morte"
+                        and (not ids or z["id"] in ids)
+                        and (not mk_syms or z["sym"] in mk_syms)
+                    ]
+                    for z in back:
+                        set_manual(st, z, "keep", now)
+                    replies.append("✅ Zones remises : " + ", ".join(f'#{z["id"]}' for z in back) if back else "Aucune zone à remettre.")
+            elif disable_pattern.search(cl_norm):
+                replies.append(bulk_command(cfg, st, disable_pattern.sub("", cl_norm).strip(), now, True))
+            elif enable_pattern.search(cl_norm):
+                replies.append(bulk_command(cfg, st, enable_pattern.sub("", cl_norm).strip(), now, False))
 
-    # 8. Diagnostic (/diag)
-    if re.search(r"\b(diag|diagnostic|diagnostique|explique|expliquer|analyse|analyser|pourquoi|comment)\b", norm):
+    # 7. Diagnostic (/diag)
+    if not replies and re.search(r"\b(diag|diagnostic|diagnostique|explique|expliquer|analyse|analyser|pourquoi|comment)\b", norm):
         d_markets = find_all_markets_in_text(cfg, t)
         d_tfs = parse_args(cfg, t)[1]
         if d_markets:
@@ -2035,24 +2158,28 @@ def handle(tg, cfg, st, text, now, data=None):
                 for tf in d_tfs or ["H1"]:
                     replies.append(diag(cfg, st, data or {}, mk, tf, now))
 
-    # 9. Contexte / Killzone / Asie / Volatilité
-    if re.search(r"\b(contexte|killzone|kz|session|sessions|asie|manipulation|volatilite|moment|fenetre|entrer)\b", norm):
+    # 8. Contexte / Killzone / Asie / Volatilité
+    if not replies and re.search(r"\b(contexte|killzone|kz|session|sessions|asie|manipulation|volatilite|moment|fenetre|entrer)\b", norm):
         c_markets = find_all_markets_in_text(cfg, t) or cfg["markets"]
         replies.append(
             "⏰ Contexte horaire maintenant (heure de Paris)\n\n"
             + "\n\n".join(market_context(cfg, st, data or {}, m, now) for m in c_markets)
         )
 
-    # 10. État global des biais
+    # 9. État global des biais (y compris les questions sur le biais)
     if not replies and re.search(r"\b(etat|biais|biaix|tendances?|resume|resumer|bilan)\b", norm):
-        nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
-        replies.append(
-            "📍 Biais par marché\n"
-            + "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
-            + f"\n\nZones actives : {sum(1 for z in st['zones'].values() if live(st, z, now))} · ignorées/mortes : {nz}"
-        )
+        q_markets = find_all_markets_in_text(cfg, t)
+        if q_markets:
+            replies.append("📍 Biais demandé\n" + "\n".join(bias_line(cfg, st, m["symbol"]) for m in q_markets))
+        else:
+            nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
+            replies.append(
+                "📍 Biais par marché\n"
+                + "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
+                + f"\n\nZones actives : {sum(1 for z in st['zones'].values() if live(st, z, now))} · ignorées/mortes : {nz}"
+            )
 
-    # 11. Affichage de zones (toutes ou sur un/plusieurs marchés)
+    # 10. Affichage de zones (toutes ou sur un/plusieurs marchés)
     if not replies:
         m_list = find_all_markets_in_text(cfg, t)
         tfs = parse_args(cfg, t)[1]
