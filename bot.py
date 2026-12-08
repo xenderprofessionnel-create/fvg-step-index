@@ -1,15 +1,16 @@
 # bot.py
 """Orchestration : cycle de vie des zones, confirmations, alertes, run()."""
 
-import os, sys, time, json
-from bot_core import (GRAN, TFS, ALL_TFS, CONF_TF, STATE_FILE,
+import os, sys, time, json, calendar
+from bot_core import (GRAN, TFS, ALL_TFS, CONF_TF, STATE_FILE, CHAT_ID,
                        fmt_p, dt_full, ddmm, atr, body, wicks, mirror, red, green,
                        hit_zone, load_config, load_state, save_state, prune_old_dead_zones,
                        reapply_rules, compute_ignored, set_manual, conf_tfs, prox_tf,
-                       Telegram, Deriv, window_candles)
+                       Telegram, Deriv, window_candles, is_engulfing, is_hammer_or_pinbar, split)
 from smc_engine import (find_liquidity, discover, build_rec, htf_liquidity, zkey,
                          analyze_price_behavior, auto_direction, fvgs, is_immediate_rebalance,
-                         detect_mss, detect_nested_fvg, to_real)
+                         detect_mss, detect_nested_fvg, to_real, premium, pool_real,
+                         check_sweep, has_mss_impulse)
 from sessions import entry_quality, get_session, grid_of
 from formatter import (names, dir_text, zone_line, by_market, touch_msg, overshoot_msg,
                         fvg_evaluation, confluence_score, prem_tag, qitem, handle,
@@ -25,7 +26,6 @@ def direction_of(cfg, st, sym, dm):
 def recent_cutoff(now):
     from bot_core import TZ_HOURS
     loc = time.gmtime(now + TZ_HOURS * 3600)
-    import calendar
     return calendar.timegm((loc.tm_year, loc.tm_mon, loc.tm_mday, 0, 0, 0)) - int(round(TZ_HOURS * 3600)) - 86400
 
 def is_recent(z, now): return z["t"] >= recent_cutoff(now)
@@ -143,9 +143,8 @@ def init_conf(z, data):
 
 def check_confirmations(z, data, alerts):
     zone_closed = data.get(z["sym"], {}).get(z["tf"], ([], None))[0]
-    from bot_core import candle_signals as cs_fn  # placeholder
-    # Inline candle signals to avoid circular import:
-    from bot_core import is_engulfing, is_hammer_or_pinbar
+    
+    # 🟢 CORRECTION : plus d'import fantôme, on définit sig_list localement
     def sig_list(prev_c, curr_c, tf):
         if not hit_zone(z, curr_c): return []
         d = z["dir"]; sigs = []
@@ -247,7 +246,6 @@ def analyse(cfg, st, data, now):
                 if key in index: continue
                 rec.update(id=st["next_id"], seen=now, ignored=False)
                 zid = str(rec["id"])
-                # [v3] FVG imbriqué MTF
                 rec["nested_fvg"] = detect_nested_fvg(rec, data, d)
                 r = refresh_zone(rec, closed, fm)
                 if r: new_dead[zid] = r
@@ -361,7 +359,6 @@ def handle_update(tg, cfg, st, u, now, data):
         else: handle(tg, cfg, st, txt, now, data)
 
 def process_updates(tg, cfg, st, ups, now, data=None):
-    from bot_core import CHAT_ID as CID  # avoid re-import shadowing
     fails = st.setdefault("tg_fail", {})
     changed = False
     for u in sorted(ups, key=lambda x: x["update_id"]):
@@ -390,9 +387,6 @@ def flush(tg, st):
 
 # ─── Run ───
 def run(mode="", deriv=None, tg=None, now=None):
-    from bot_core import CHAT_ID as _CHAT
-    global CHAT_ID
-    CHAT_ID = _CHAT
     cfg = load_config()
     if mode == "reset":
         try: os.remove(STATE_FILE)
@@ -410,8 +404,7 @@ def run(mode="", deriv=None, tg=None, now=None):
         for tf in ALL_TFS:
             try:
                 cs = deriv.candles(m["symbol"], tf, window_candles(tf, cfg) + 20)
-                from bot_core import split as _split
-                data.setdefault(m["symbol"], {})[tf] = _split(cs, GRAN[tf], now)
+                data.setdefault(m["symbol"], {})[tf] = split(cs, GRAN[tf], now)
             except Exception as e:
                 print(f'Données indisponibles {m["symbol"]} {tf} : {e}')
 
