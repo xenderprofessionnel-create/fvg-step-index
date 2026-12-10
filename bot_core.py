@@ -1,5 +1,5 @@
 # bot_core.py
-"""Infrastructure : Deriv, Telegram, bougies, state, config, règles."""
+"""Infrastructure : Deriv, Telegram, bougies, state, config, règles, filtres d'alertes."""
 
 import calendar, datetime, json, os, re, time, unicodedata
 import urllib.parse, urllib.request
@@ -8,10 +8,10 @@ from bisect import bisect_left
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 GRAN = {"D1": 86400, "H4": 14400, "H1": 3600, "M30": 1800}
-TFS = ["D1", "H4", "H1"]
+TFS = ["D1", "H4", "H1", "M30"]
 CONF_TF = "M30"
-ALL_TFS = TFS + [CONF_TF]
-STATE_VERSION = 3
+ALL_TFS = ["D1", "H4", "H1", "M30"]
+STATE_VERSION = 4
 STATE_FILE = "bot_state.json"
 CONFIG_FILE = "config.json"
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
@@ -30,19 +30,20 @@ CONFIG_DEFAULTS = {
     "bias_candles": {"D1": 30},
     "neutral_bias": True,
     "window_days": 30,
+    "m30_window_days": 7,
     "gap_atr": 0.2,
     "sweep_min_atr": 0.1,
-    "sweep_lookback": 5,          # [v3] était 3 : un sweep peut être 5-8 bougies avant
+    "sweep_lookback": 5,
     "eq_tol_atr": 0.1,
     "liq_swing_n": 3,
     "ob_fvg_overlap": True,
     "ob_requires_sweep": True,
-    "fvg_requires_sweep": True,   # [v3] était False : qualité > quantité
-    "fvg_no_sweep_max": 0,        # [v3] était 3 : aucun FVG sans sweep
-    "immediate_rebalance_age": 3, # [v3] NOUVEAU : bougies max pour combler = IR
+    "fvg_requires_sweep": True,
+    "fvg_no_sweep_max": 0,
+    "immediate_rebalance_age": 3,
     "ote_lo": 0.618, "ote_hi": 0.706,
     "silver_bullet_grids": ["indices"],
-    "proximity_tf": {"D1": "H4", "H4": "H4", "H1": "H1"},
+    "proximity_tf": {"D1": "H4", "H4": "H4", "H1": "H1", "M30": "M30"},
     "approach_atr": 1.0,
     "prox_pause_m30": 5,
     "prealert_gap_min": 30,
@@ -51,6 +52,8 @@ CONFIG_DEFAULTS = {
     "revisit_cooldown_min": 60,
     "overshoot_cooldown_min": 90,
     "killzone_mute_bad": True,
+    "engulfing_max_candles_after": 6,
+    "engulfing_near_atr": 1.5,
 }
 
 # ─── Utils ───
@@ -90,16 +93,18 @@ def fuzzy_match_word(word, candidates, min_ratio=0.76):
         if r > best_r: best_c, best_r = c, r
     return best_c if best_r >= min_ratio else None
 
-def window_candles(tf, cfg): return (86400 // GRAN[tf]) * cfg["window_days"]
+def window_candles(tf, cfg):
+    days = cfg.get("m30_window_days", 7) if tf == "M30" else cfg["window_days"]
+    return (86400 // GRAN[tf]) * days
 
 def dir_text(d):
     return "▼ baissier" if d == "bear" else ("▲ haussier" if d == "bull" else "⚪ neutre")
 
 def conf_tfs(zone_tf):
-    return {"D1": ["D1", "H4"], "H4": ["H4", "H1", "M30"], "H1": ["H1", "M30"]}.get(zone_tf, [])
+    return {"D1": ["D1", "H4"], "H4": ["H4", "H1", "M30"], "H1": ["H1", "M30"], "M30": ["M30"]}.get(zone_tf, [])
 
 def prox_tf(cfg, zone_tf):
-    return cfg.get("proximity_tf", {"D1": "H4", "H4": "H4", "H1": "H1"}).get(zone_tf, zone_tf)
+    return cfg.get("proximity_tf", {"D1": "H4", "H4": "H4", "H1": "H1", "M30": "M30"}).get(zone_tf, zone_tf)
 
 def label(z): return KIND_LABEL[(z["kind"], z["dir"])]
 
@@ -147,6 +152,32 @@ def is_engulfing(prev, curr, direction):
         return red(prev) and green(curr) and clo <= plo and chi >= phi and body(curr) > body(prev)
     return green(prev) and red(curr) and chi >= phi and clo <= plo and body(curr) > body(prev)
 
+def is_multi_engulfing(candles, idx, direction, min_candles=2, max_lookback=4):
+    """Vérifie si la bougie à `idx` avale au moins `min_candles` bougies consécutives précédentes."""
+    if idx < min_candles or idx >= len(candles):
+        return 0
+    curr = candles[idx]
+    if direction == "bull" and not green(curr):
+        return 0
+    if direction == "bear" and not red(curr):
+        return 0
+
+    clo, chi = min(curr["o"], curr["c"]), max(curr["o"], curr["c"])
+    engulfed = 0
+    for k in range(1, min(max_lookback, idx) + 1):
+        p = candles[idx - k]
+        # On exige des bougies contraires au biais pour former une vraie structure avalée
+        if direction == "bull" and not red(p):
+            break
+        if direction == "bear" and not green(p):
+            break
+        plo, phi = min(p["o"], p["c"]), max(p["o"], p["c"])
+        if clo <= plo and chi >= phi and body(curr) > body(p):
+            engulfed += 1
+        else:
+            break
+    return engulfed if engulfed >= min_candles else 0
+
 # ─── Config & State ───
 def load_config():
     with open(CONFIG_FILE, encoding="utf-8") as fh:
@@ -154,6 +185,15 @@ def load_config():
     for k, v in CONFIG_DEFAULTS.items():
         cfg.setdefault(k, v)
     return cfg
+
+def default_alert_prefs():
+    return {
+        "mode": "all",          # "all", "touches_only", "engulfing_only"
+        "tfs": [],              # ex: ["M30"] ou ["H1"] ou [] (tous)
+        "kinds": [],            # ex: ["FVG", "OB"] ou [] (tous)
+        "engulfing_pre": True,  # alerter avant clôture de l'englobante
+        "engulfing_post": True, # alerter après clôture de l'englobante
+    }
 
 def load_state():
     try:
@@ -164,8 +204,14 @@ def load_state():
     ver = st.get("version", 1)
     for k, v in (("next_id", 1), ("zones", {}), ("tg_offset", 0), ("initialized", False),
                  ("bias", {}), ("manual", {}), ("last_run", None), ("outbox", []),
-                 ("prealerts", True), ("last_prealert", 0), ("rules", []), ("tg_fail", {})):
+                 ("prealerts", True), ("last_prealert", 0), ("rules", []), ("tg_fail", {}),
+                 ("alert_prefs", default_alert_prefs())):
         st.setdefault(k, v)
+    if not isinstance(st.get("alert_prefs"), dict):
+        st["alert_prefs"] = default_alert_prefs()
+    else:
+        for k, v in default_alert_prefs().items():
+            st["alert_prefs"].setdefault(k, v)
     if ver < STATE_VERSION:
         st["zones"] = {}
         st["initialized"] = False
@@ -188,6 +234,45 @@ def prune_old_dead_zones(st, now, max_age_days=60):
         if z.get("state") == "morte" and z.get("t", 0) < cutoff:
             if not z.get("pair") or z.get("pair") not in active_pairs:
                 del st["zones"][zid]
+
+# ─── Filtres d'alertes (préférences utilisateur) ───
+def allow_alert(st, category, z=None, stage=None):
+    """Vérifie si une alerte doit être envoyée selon st['alert_prefs'].
+    category: 'new_zone', 'touch', 'overshoot', 'confirm', 'engulfing', 'prealert'
+    stage: 'pre' (avant clôture) ou 'post' (après clôture) pour category == 'engulfing'
+    """
+    prefs = st.get("alert_prefs") or default_alert_prefs()
+    mode = prefs.get("mode", "all")
+    tfs = prefs.get("tfs") or []
+    kinds = prefs.get("kinds") or []
+
+    if z is not None:
+        if tfs and z.get("tf") not in tfs:
+            return False
+        if kinds and z.get("kind") not in kinds:
+            return False
+
+    if mode == "all":
+        if category == "engulfing":
+            if stage == "pre" and not prefs.get("engulfing_pre", True):
+                return False
+            if stage == "post" and not prefs.get("engulfing_post", True):
+                return False
+        return True
+
+    if mode == "touches_only":
+        return category == "touch"
+
+    if mode == "engulfing_only":
+        if category != "engulfing":
+            return False
+        if stage == "pre" and not prefs.get("engulfing_pre", True):
+            return False
+        if stage == "post" and not prefs.get("engulfing_post", True):
+            return False
+        return True
+
+    return True
 
 # ─── Règles persistantes ───
 def zone_matches(z, f):

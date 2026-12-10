@@ -1,12 +1,12 @@
 # formatter.py
-"""Messages Telegram + commandes + langage naturel."""
+"""Messages Telegram + commandes + langage naturel + filtres d'alertes."""
 
 import re, datetime
 from difflib import SequenceMatcher
 from bot_core import (KIND_LABEL, KIND_EMOJI, DIR_WORDS, TFS, ALL_TFS, CONF_TF,
                        fmt_p, dt_full, ddmm, dir_text, norm_word, strip_acc,
                        fuzzy_match_word, label, compute_ignored, set_manual,
-                       zone_matches, hit_zone)
+                       zone_matches, hit_zone, default_alert_prefs)
 from smc_engine import premium, pool_real, to_real, fvgs, find_liquidity, check_sweep, has_mss_impulse
 from sessions import entry_quality, get_session, LEVEL_ICON, LEVEL_ORDER
 
@@ -25,6 +25,7 @@ def fvg_evaluation(z):
     p = premium(z)
     has_sweep = bool(z.get("swept"))
     has_imp = bool(z.get("has_mss_imp"))
+    is_synced = bool(z.get("synced_with"))
     reasons = []
     reasons.append("1re touche" if is_fresh else f"déjà touché {max(1, visits)}×")
     if p == "fav": reasons.append("Discount (bull)" if z["dir"] == "bull" else "Premium (bear)")
@@ -32,13 +33,17 @@ def fvg_evaluation(z):
     elif p == "defav": reasons.append("mauvaise zone")
     if has_sweep: reasons.append("liquidité balayée")
     elif has_imp: reasons.append("impulsion/MSS")
+    if is_synced: reasons.append("synchro H1+M30")
     if not is_fresh or p == "defav":
         if not is_fresh and p == "defav": v = "❌ MAUVAIS FVG (déjà touché + zone défavorable)"
         elif p == "defav": v = "❌ MAUVAIS FVG (zone défavorable)"
         else: v = "🟡 FVG MOYEN (déjà touché)"
-    elif p == "fav" and (has_sweep or has_imp or z.get("pair")): v = "✅ BON FVG (frais + bonne zone + structure)"
-    elif p == "fav": v = "✅ BON FVG (frais + bonne zone)"
-    else: v = "🟡 FVG MOYEN (frais, à surveiller)"
+    elif p == "fav" and (has_sweep or has_imp or z.get("pair") or is_synced):
+        v = "✅ BON FVG (frais + bonne zone + structure)"
+    elif p == "fav":
+        v = "✅ BON FVG (frais + bonne zone)"
+    else:
+        v = "🟡 FVG MOYEN (frais, à surveiller)"
     return v, reasons
 
 def confluence_score(z):
@@ -49,9 +54,10 @@ def confluence_score(z):
     if z.get("pair") or p == "fav": s += 1
     elif p == "cheval": s += 0.5
     if z.get("has_mss_imp"): s += 1
+    if z.get("synced_with"): s += 1  # Bonus probabilité H1 + M30 synchronisés
     al = z.get("above_liq")
     if not (al and al.get("touches", 1) >= 2): s += 1
-    return round(s, 1)
+    return round(min(s, 5.0), 1)
 
 def invalidation_level(z):
     span = max(z["top"] - z["bot"], 1e-6)
@@ -82,6 +88,7 @@ def zone_line(z):
     s += f' · {z.get("session", "—")}{sb} · formée {dt_full(z["t"])} · {state_tag(z)}'
     if z.get("pair"): s += " · 🔗 FVG+OB"
     if z.get("nested_fvg"): s += f' · 🔗 imbriqué {z["nested_fvg"]}'
+    if z.get("synced_with"): s += f' · 🔄 Synchro H1+M30 ({", ".join(z["synced_with"])})'
     sw, tg = z.get("swept"), z.get("target")
     if sw:
         tch = sw.get("touches", 1)
@@ -111,6 +118,17 @@ def by_market(cfg, st, zs, head=""):
 def touch_msg(cfg, z, reason):
     return f"🎯 CONFIRMATION — {names(cfg)[z['sym']]}\n{zone_line(z)}\n{reason}"
 
+def engulfing_msg(cfg, z, ev):
+    """Message dédié aux englobantes multi-bougies (avant ou après clôture, dedans ou proche)."""
+    is_pre = ev["stage"] == "pre"
+    head = "⏳ ENGLOBANTE EN FORMATION (avant clôture)" if is_pre else "🕯️ ENGLOBANTE CLÔTURÉE"
+    loc = "à l'intérieur de la zone" if ev["location"] == "inside" else "à l'extérieur (proche après contact de la zone)"
+    sens = "HAUSSIÈRE ▲" if z["dir"] == "bull" else "BAISSIÈRE ▼"
+    return (f"{head} — {names(cfg)[z['sym']]}\n"
+            f"{zone_line(z)}\n"
+            f"• Signal : Englobante {sens} avalant {ev['count']} bougies ({ev['tf']}) {loc}\n"
+            f"• Bougie : {dt_full(ev['t'])} (clôture/actuel {fmt_p(ev['close'])})")
+
 def overshoot_msg(cfg, z, os_t):
     al = z.get("above_liq")
     side = "au-dessus de la zone" if z["dir"] == "bear" else "en dessous de la zone"
@@ -129,6 +147,83 @@ def market_context(cfg, st, data, m, now):
 def qitem(cfg, text, levels):
     mute = cfg.get("killzone_mute_bad", True) and levels and all(l == "bad" for l in levels)
     return dict(text=text, silent=bool(mute))
+
+def describe_alert_prefs(st):
+    prefs = st.get("alert_prefs") or default_alert_prefs()
+    mode = prefs.get("mode", "all")
+    tfs = ", ".join(prefs.get("tfs") or []) or "toutes (D1, H4, H1, M30)"
+    kinds = ", ".join(prefs.get("kinds") or []) or "tous (FVG + OB)"
+    if mode == "all":
+        return f"🔔 Mode d'alerte : TOUT (nouvelles zones, contacts, englobantes avant/après clôture, confirmations) · TF : {tfs} · Types : {kinds}"
+    if mode == "touches_only":
+        return f"🎯 Mode d'alerte : SEULEMENT les contacts de zones · TF : {tfs} · Types : {kinds}"
+    if mode == "engulfing_only":
+        st_txt = []
+        if prefs.get("engulfing_pre", True): st_txt.append("avant clôture")
+        if prefs.get("engulfing_post", True): st_txt.append("après clôture")
+        return f"🕯️ Mode d'alerte : SEULEMENT les englobantes ({' & '.join(st_txt) or 'toutes'}) dans/proche des zones · TF : {tfs} · Types : {kinds}"
+    return f"🔔 Mode d'alerte : {mode}"
+
+def parse_alert_pref_command(st, text):
+    """Détecte et applique les commandes de filtrage d'alertes en langage naturel."""
+    norm = strip_acc(text).lower().strip()
+
+    # 1) "alerte tout" / "alertes tout" / "tout alerter"
+    if re.fullmatch(r"(?:alerte|alertes|active|activer|remet|remets)\s+(?:tout|tous|toutes|tout le monde|normal)", norm) or norm in ("alerte tout", "alertes tout", "tout alerter"):
+        st["alert_prefs"] = default_alert_prefs()
+        st["prealerts"] = True
+        return "✅ Filtres réinitialisés : tu recevras désormais **TOUTES** les alertes (nouvelles zones, contacts, englobantes avant/après clôture, confirmations et approches)."
+
+    # Vérifie si l'utilisateur configure un filtre d'alerte
+    if not re.search(r"\b(alerte|alertes|previens|prevenir|notifie|notifier|uniquement|seulement)\b", norm):
+        return None
+
+    has_only = bool(re.search(r"\b(seulement|uniquement|que|juste)\b", norm))
+    has_contact = bool(re.search(r"\b(contact|contacts|touche|touches|toucher|retour|retours)\b", norm))
+    has_engulf = bool(re.search(r"\b(englobant\w*|avalement\w*)\b", norm))
+
+    if not (has_only or has_contact or has_engulf):
+        return None
+
+    # Extraction des timeframes mentionnés
+    tfs = []
+    for tf in ("D1", "H4", "H1", "M30"):
+        if re.search(rf"\b{tf.lower()}\b", norm):
+            tfs.append(tf)
+
+    # Extraction des types mentionnés (FVG / SIBI / BISI / OB)
+    kinds = []
+    if re.search(r"\b(fvg|sibi|bisi)\b", norm):
+        kinds.append("FVG")
+    if re.search(r"\b(ob|order\s*block\w*)\b", norm):
+        kinds.append("OB")
+
+    prefs = default_alert_prefs()
+    prefs["tfs"] = tfs
+    prefs["kinds"] = kinds
+
+    if has_engulf:
+        prefs["mode"] = "engulfing_only"
+        has_pre = bool(re.search(r"\bavant\b", norm))
+        has_post = bool(re.search(r"\bapres\b", norm))
+        if has_pre and not has_post:
+            prefs["engulfing_pre"] = True
+            prefs["engulfing_post"] = False
+        elif has_post and not has_pre:
+            prefs["engulfing_pre"] = False
+            prefs["engulfing_post"] = True
+        else:
+            prefs["engulfing_pre"] = True
+            prefs["engulfing_post"] = True
+        st["alert_prefs"] = prefs
+        return "✅ Préférence enregistrée !\n" + describe_alert_prefs(st)
+
+    if has_contact or has_only:
+        prefs["mode"] = "touches_only"
+        st["alert_prefs"] = prefs
+        return "✅ Préférence enregistrée !\n" + describe_alert_prefs(st)
+
+    return None
 
 # ─── Parsing commandes ───
 KIND_WORDS = {"FVG": "FVG", "SIBI": "FVG", "BISI": "FVG", "OB": "OB"}
@@ -285,6 +380,10 @@ def bulk_command(cfg, st, text, now, disable):
 HELP = ("💬 Parle-moi naturellement (pas besoin de '/' ni d'orthographe parfaite) !\n"
         "• « Montre moi les zones sur XAUUSD » → zones actives (verdict BON / MOYEN / MAUVAIS)\n"
         "• « Mets le V75 en baissier » / « XAUUSD haussier » / « repasse l'or en auto » → biais\n"
+        "• « Alerte moi seulement sur les contact de zones en M30 » → filtre d'alertes\n"
+        "• « Alerte moi seulement sur les contact des FVG ou OB en m30 » → filtre par type/TF\n"
+        "• « Alerte moi sur les creation des englobante avant et apres leurs cloture... »\n"
+        "• « Alerte tout » → réactive toutes les alertes\n"
         "• « Quel est le contexte / la killzone sur l'or ? » → fenêtre & manipulation du jour\n"
         "• « Diagnostique le V50 en H1 » → sweep, MSS, absorption/HRLR, FVG/OB, IR\n"
         "• « Ignore les zones 12 et 14 » / « Garde la 12 » / « Zones ignorées »\n"
@@ -382,7 +481,6 @@ def bias_line(cfg, st, sym):
     return f"{nm} : {dir_text(b['dir'])} ({src})"
 
 def _format_market_zones(cfg, st, market, now, tfs=None):
-    from bot_core import load_state
     zs = [z for z in st["zones"].values() if not z.get("ignored") and z.get("state") != "morte"
           and z["sym"] == market["symbol"] and (not tfs or z["tf"] in tfs)]
     tf_note = f" ({', '.join(tfs)})" if tfs else ""
@@ -439,7 +537,7 @@ def diag(cfg, st, data, market, tf, now):
         elif sw:
             r = pool_real(sw, d)
             lines.append(f"{head} · ✅ Sweep {r['type']} ({r.get('touches',1)}×) à {fmt_p(r['price'])}")
-        else: lines.append(f"{head} · ⚠️ Pas de sweep (FVG gardé si recent)")
+        else: lines.append(f"{head} · ⚠️ Pas de sweep (FVG gardé si récent)")
     return "\n".join(lines)
 
 def handle(tg, cfg, st, text, now, data=None):
@@ -468,12 +566,12 @@ def handle(tg, cfg, st, text, now, data=None):
             nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
             act = sum(1 for z in st["zones"].values() if not z.get("ignored") and z.get("state") != "morte")
             tg.send("📍 Biais par marché\n" + "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
-                    + f"\n\nZones actives : {act} · ignorées/mortes : {nz}")
+                    + f"\n\nZones actives : {act} · ignorées/mortes : {nz}\n" + describe_alert_prefs(st))
         elif cmd == "/attention":
             a = strip_acc(arg.strip().lower())
-            if a in ("on", "oui", "activer", "activees"): st["prealerts"] = True; tg.send("🔔 Alertes activées.")
-            elif a in ("off", "non", "stop", "couper", "coupees"): st["prealerts"] = False; tg.send("🔕 Alertes coupées.")
-            else: tg.send("Alertes : " + ("activées" if st.get("prealerts", True) else "coupées"))
+            if a in ("on", "oui", "activer", "activees"): st["prealerts"] = True; tg.send("🔔 Alertes d'approche activées.")
+            elif a in ("off", "non", "stop", "couper", "coupees"): st["prealerts"] = False; tg.send("🔕 Alertes d'approche coupées.")
+            else: tg.send("Alertes d'approche : " + ("activées" if st.get("prealerts", True) else "coupées"))
         elif cmd in ("/desactiver", "/desactive"): tg.send(bulk_command(cfg, st, arg, now, True))
         elif cmd in ("/activer", "/reactiver", "/active"): tg.send(bulk_command(cfg, st, arg, now, False))
         elif cmd == "/zones":
@@ -505,6 +603,12 @@ def handle(tg, cfg, st, text, now, data=None):
                 for mk in ms:
                     for tf in tfs or ["H1"]: tg.send(diag(cfg, st, data or {}, mk, tf, now))
         else: tg.send("Commande inconnue. Tape /aide.")
+        return
+
+    # ─── Commandes naturelles de filtrage d'alertes ───
+    pref_reply = parse_alert_pref_command(st, t)
+    if pref_reply:
+        tg.send(pref_reply)
         return
 
     norm = strip_acc(t).lower()
@@ -591,7 +695,7 @@ def handle(tg, cfg, st, text, now, data=None):
             nz = sum(1 for z in st["zones"].values() if z.get("ignored"))
             act = sum(1 for z in st["zones"].values() if not z.get("ignored") and z.get("state") != "morte")
             replies.append("📍 Biais par marché\n" + "\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
-                          + f"\n\nZones actives : {act} · ignorées/mortes : {nz}")
+                          + f"\n\nZones actives : {act} · ignorées/mortes : {nz}\n" + describe_alert_prefs(st))
 
     if not replies:
         ms = find_all_markets_in_text(cfg, t)
@@ -603,4 +707,4 @@ def handle(tg, cfg, st, text, now, data=None):
             replies.append("📋 Zones actives\n\n" + by_market(cfg, st, zs) if zs else "Aucune zone active.")
 
     if replies: tg.send("\n\n".join(replies))
-    else: tg.send("Je n'ai pas tout saisi. Essaie : « Montre moi les zones sur l'or », « Mets le V75 en baissier », « Contexte sur le V50 », « /aide ».")
+    else: tg.send("Je n'ai pas tout saisi. Essaie : « Montre moi les zones sur l'or », « Alerte moi seulement sur les contact de zones en M30 », « Alerte tout », « /aide ».")

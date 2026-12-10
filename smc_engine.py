@@ -1,9 +1,9 @@
 # smc_engine.py
-"""Moteur SMC : liquidité, sweep, MSS, FVG, Immediate Rebalance, OB, fib, régimes, MTF."""
+"""Moteur SMC : liquidité, sweep, MSS, FVG (H1/M30), Immediate Rebalance, OB, synchro H1+M30."""
 
 from bisect import bisect_left
 from bot_core import (GRAN, TFS, atr, swings, body, wicks, red, green, mirror,
-                       hit_zone, fmt_p, dt_full)
+                       hit_zone, fmt_p, dt_full, window_candles)
 from sessions import zone_session
 
 HIGH_T = {"EQH", "SH", "Asian High", "PDH"}
@@ -117,10 +117,9 @@ def pool_real(p, d):
     if d == "bull": r["type"], r["price"] = SWAP[p["type"]], -p["price"]
     return r
 
-# ─── NOUVEAU : Immediate Rebalance (PDF vidéo 10) ───
+# ─── Immediate Rebalance ───
 def is_immediate_rebalance(cs, fvg_idx, max_age=3):
-    """Un FVG comblé dans les `max_age` bougies suivantes = pas exploitable.
-    Retourne True si la bougie suivante (max_age bougies) clôture dans le gap."""
+    """Un FVG comblé dans les `max_age` bougies suivantes = pas exploitable."""
     if fvg_idx + 1 >= len(cs): return False
     bot, top = cs[fvg_idx]["h"], cs[fvg_idx - 2]["l"]
     if bot >= top: return False
@@ -129,7 +128,7 @@ def is_immediate_rebalance(cs, fvg_idx, max_age=3):
             return True
     return False
 
-# ─── NOUVEAU : MSS réel (PDF vidéo 4) ───
+# ─── MSS réel ───
 def detect_mss(cs, fvg_idx, lookback=30, swing_n=3):
     """Vrai MSS : la bougie impulsive clôture au-delà d'un swing majeur récent (en miroir)."""
     if fvg_idx < lookback or fvg_idx < 1: return False
@@ -139,16 +138,13 @@ def detect_mss(cs, fvg_idx, lookback=30, swing_n=3):
     _, last_high_val = max(H, key=lambda x: x[0])
     return cs[fvg_idx - 1]["c"] > last_high_val
 
-# ─── Impulsion + MSS combinés ───
 def has_mss_impulse(cs, idx, pools=None):
-    """Vérifie : (a) impulsion nette (corps > mèches sur c2 ou c3)
-                  (b) MSS récent (clôture au-delà d'un swing majeur)."""
     c2, c3 = cs[idx - 1], cs[idx]
     imp = body(c2) >= wicks(c2) or body(c3) >= wicks(c3)
     if not imp: return False
     return detect_mss(cs, idx)
 
-# ─── NOUVEAU : FVG imbriqué MTF (PDF vidéo 11) ───
+# ─── FVG imbriqué MTF ───
 def detect_nested_fvg(z, data, d):
     """Vérifie si le FVG est imbriqué dans un FVG d'une TF supérieure."""
     for htf in TFS:
@@ -161,6 +157,40 @@ def detect_nested_fvg(z, data, d):
             if z["bot"] >= hbot and z["top"] <= htop:
                 return htf
     return None
+
+# ─── Synchronisation H1 + M30 (FVG et OB) ───
+def update_h1_m30_sync(zones, data):
+    """Synchronise les zones H1 et M30 (FVG ou OB) situées au même niveau ou presque."""
+    for z in zones:
+        z["synced_with"] = []
+
+    by_sym = {}
+    for z in zones:
+        if z.get("state") == "morte": continue
+        if z.get("tf") in ("H1", "M30"):
+            by_sym.setdefault(z["sym"], []).append(z)
+
+    for sym, szs in by_sym.items():
+        h1_list = [z for z in szs if z["tf"] == "H1"]
+        m30_list = [z for z in szs if z["tf"] == "M30"]
+        if not h1_list or not m30_list:
+            continue
+        m30_dm = data.get(sym, {}).get("M30")
+        tol = 0.35 * atr(m30_dm[0]) if (m30_dm and m30_dm[0]) else 0.0
+
+        for zh in h1_list:
+            for zm in m30_list:
+                if zh["dir"] != zm["dir"]:
+                    continue
+                # Chevauchement exact ou proximité très serrée (<= tol)
+                overlaps = (zh["bot"] - tol) <= zm["top"] and (zh["top"] + tol) >= zm["bot"]
+                if overlaps:
+                    tag_m = f"M30 {zm['kind']} #{zm['id']}"
+                    tag_h = f"H1 {zh['kind']} #{zh['id']}"
+                    if tag_m not in zh["synced_with"]:
+                        zh["synced_with"].append(tag_m)
+                    if tag_h not in zm["synced_with"]:
+                        zm["synced_with"].append(tag_h)
 
 def fvgs(cs, kind):
     out = []
@@ -200,7 +230,6 @@ def analyze_price_behavior(z, closed):
     recent = post[-6:]
     in_zone = [c for c in recent if hit_zone(z, c)]
     if len(in_zone) < 2: return None
-    reject = (lambda c: c["l"] - min(c["o"], c["c"])) if z["dir"] == "bull" else (lambda c: max(c["o"], c["c"]) - c["h"]) # unused
     rw_fn = (lambda c: min(c["o"], c["c"]) - c["l"]) if z["dir"] == "bull" else (lambda c: c["h"] - max(c["o"], c["c"]))
     good_fn = green if z["dir"] == "bull" else red
     wr = sb = dc = 0
@@ -214,13 +243,13 @@ def analyze_price_behavior(z, closed):
     if dc >= 2: return "displacement"
     return None
 
-# ─── Découverte ───
+# ─── Découverte (identique D1 / H4 / H1 / M30) ───
 def discover(cs, tf, cfg, pools):
     if len(cs) < 20: return []
     gran = GRAN[tf]
     a = atr(cs)
     min_gap, min_pen = cfg["gap_atr"] * a, cfg.get("sweep_min_atr", 0.1) * a
-    first = len(cs) - __import__("bot_core").window_candles(tf, cfg)
+    first = len(cs) - window_candles(tf, cfg)
     ir_age = cfg.get("immediate_rebalance_age", 3)
     price = cs[-1]["c"]
     out, cands = [], []
@@ -228,7 +257,6 @@ def discover(cs, tf, cfg, pools):
     for f in fvgs(cs, "bear"):
         i = f["i"]
         if f["top"] - f["bot"] < min_gap or i < first: continue
-        # [v3] Rejet des Immediate Rebalance
         if is_immediate_rebalance(cs, i, ir_age): continue
 
         sw = check_sweep(cs, i, pools, min_pen, cfg.get("sweep_lookback", 5))
@@ -274,7 +302,7 @@ def discover(cs, tf, cfg, pools):
 def build_rec(c, sym, tf, d, grid, cfg):
     bot, top = to_real(c["bot"], c["top"], d)
     rec = dict(kind=c["kind"], sym=sym, tf=tf, dir=d, t=c["t"], ti=c["ti"], bot=bot, top=top,
-               has_mss_imp=bool(c.get("has_mss_imp")))
+               has_mss_imp=bool(c.get("has_mss_imp")), synced_with=[])
     lo, hi = c["leg_lo"], c["leg_hi"]
     lvl = lambda r: conv(lo + r * (hi - lo), d)
     o1, o2 = lvl(cfg.get("ote_lo", 0.618)), lvl(cfg.get("ote_hi", 0.706))

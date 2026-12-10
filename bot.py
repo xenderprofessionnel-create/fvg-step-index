@@ -1,20 +1,21 @@
 # bot.py
-"""Orchestration : cycle de vie des zones, confirmations, alertes, run()."""
+"""Orchestration : cycle de vie des zones, confirmations, englobantes pré/post clôture, alertes, run()."""
 
 import os, sys, time, json, calendar
 from bot_core import (GRAN, TFS, ALL_TFS, CONF_TF, STATE_FILE, CHAT_ID,
                        fmt_p, dt_full, ddmm, atr, body, wicks, mirror, red, green,
                        hit_zone, load_config, load_state, save_state, prune_old_dead_zones,
                        reapply_rules, compute_ignored, set_manual, conf_tfs, prox_tf,
-                       Telegram, Deriv, window_candles, is_engulfing, is_hammer_or_pinbar, split)
+                       Telegram, Deriv, window_candles, is_engulfing, is_multi_engulfing,
+                       is_hammer_or_pinbar, split, allow_alert)
 from smc_engine import (find_liquidity, discover, build_rec, htf_liquidity, zkey,
                          analyze_price_behavior, auto_direction, fvgs, is_immediate_rebalance,
-                         detect_mss, detect_nested_fvg, to_real, premium, pool_real,
-                         check_sweep, has_mss_impulse)
+                         detect_mss, detect_nested_fvg, update_h1_m30_sync,
+                         to_real, premium, pool_real, check_sweep, has_mss_impulse)
 from sessions import entry_quality, get_session, grid_of
-from formatter import (names, dir_text, zone_line, by_market, touch_msg, overshoot_msg,
-                        fvg_evaluation, confluence_score, prem_tag, qitem, handle,
-                        bias_command, set_bias, find_all_markets_in_text, bias_line,
+from formatter import (names, dir_text, zone_line, by_market, touch_msg, engulfing_msg,
+                        overshoot_msg, fvg_evaluation, confluence_score, prem_tag, qitem,
+                        handle, bias_command, set_bias, find_all_markets_in_text, bias_line,
                         parse_args)
 
 # ─── Biais ───
@@ -130,7 +131,7 @@ def register_entry(cfg, z, entered_t, now, touches):
         z["last_alert_t"], z["touch_t"], z["watch"] = now, entered_t, True
         touches.append(str(z["id"]))
 
-# ─── Confirmations ───
+# ─── Confirmations & Englobantes multi-bougies (avant & après clôture) ───
 def _default_tf_conf(z, closed):
     return dict(cur=closed[-1]["t"] if closed else 0, first=None, inside=False, done=False,
                 touched=z.get("state") != "fraîche", hrlr_warned=False, seen_sigs=[])
@@ -141,10 +142,86 @@ def init_conf(z, data):
         dm = data.get(z["sym"], {}).get(tf)
         z["conf"][tf] = _default_tf_conf(z, dm[0] if dm else [])
 
+def _zone_proximity_context(z, candles, idx, max_candles_after, near_dist):
+    """Vérifie si la bougie `idx` est dans la zone OU proche après un contact récent."""
+    c = candles[idx]
+    if hit_zone(z, c):
+        return "inside"
+
+    # Le prix est sorti : vérifie s'il est proche et du bon côté de la zone
+    if z["dir"] == "bull":
+        dist = c["l"] - z["top"]
+        if dist < -near_dist or dist > near_dist:
+            return None
+    else:
+        dist = z["bot"] - c["h"]
+        if dist < -near_dist or dist > near_dist:
+            return None
+
+    # Vérifie que la zone a été touchée récemment (dans les `max_candles_after` bougies précédentes)
+    start = max(0, idx - max_candles_after)
+    for k in range(idx - 1, start - 1, -1):
+        if candles[k]["t"] <= z["ti"]:
+            break
+        if hit_zone(z, candles[k]):
+            return "near_outside"
+    return None
+
+def check_engulfing_events(cfg, z, data, engulf_events):
+    """Détecte les englobantes multi-bougies (>1 bougie) dans la zone ou proche après sortie,
+    à la fois AVANT clôture (bougie en cours) et APRÈS clôture (bougie clôturée)."""
+    max_after = cfg.get("engulfing_max_candles_after", 6)
+    near_mult = cfg.get("engulfing_near_atr", 1.5)
+    seen_eng = set(z.get("seen_engulfing", []))
+
+    for tf in conf_tfs(z["tf"]):
+        dm = data.get(z["sym"], {}).get(tf)
+        if not dm or not dm[0]:
+            continue
+        closed, fm = dm
+        ordered = sorted(closed, key=lambda x: x["t"])
+        near_dist = near_mult * atr(ordered)
+
+        # 1) Vérification APRÈS clôture sur les 2 dernières bougies clôturées récentes
+        for idx in range(max(2, len(ordered) - 2), len(ordered)):
+            c = ordered[idx]
+            if c["t"] <= z["ti"]:
+                continue
+            cnt = is_multi_engulfing(ordered, idx, z["dir"], min_candles=2, max_lookback=4)
+            if cnt < 2:
+                continue
+            loc = _zone_proximity_context(z, ordered, idx, max_after, near_dist)
+            if not loc:
+                continue
+            key = f"post|{tf}|{c['t']}"
+            if key not in seen_eng:
+                seen_eng.add(key)
+                engulf_events.append(dict(
+                    zid=str(z["id"]), stage="post", tf=tf, t=c["t"],
+                    close=c["c"], count=cnt, location=loc
+                ))
+
+        # 2) Vérification AVANT clôture sur la bougie en formation `fm`
+        if fm and fm["t"] > z["ti"]:
+            combined = ordered + [fm]
+            idx = len(combined) - 1
+            cnt = is_multi_engulfing(combined, idx, z["dir"], min_candles=2, max_lookback=4)
+            if cnt >= 2:
+                loc = _zone_proximity_context(z, combined, idx, max_after, near_dist)
+                if loc:
+                    key = f"pre|{tf}|{fm['t']}"
+                    if key not in seen_eng:
+                        seen_eng.add(key)
+                        engulf_events.append(dict(
+                            zid=str(z["id"]), stage="pre", tf=tf, t=fm["t"],
+                            close=fm["c"], count=cnt, location=loc
+                        ))
+
+    z["seen_engulfing"] = sorted(seen_eng)[-120:]
+
 def check_confirmations(z, data, alerts):
     zone_closed = data.get(z["sym"], {}).get(z["tf"], ([], None))[0]
-    
-    # 🟢 CORRECTION : plus d'import fantôme, on définit sig_list localement
+
     def sig_list(prev_c, curr_c, tf):
         if not hit_zone(z, curr_c): return []
         d = z["dir"]; sigs = []
@@ -204,7 +281,7 @@ def check_confirmations(z, data, alerts):
 
 # ─── Analyse ───
 def analyse(cfg, st, data, now):
-    new_ids, touches, alerts, overshoots = [], [], [], []
+    new_ids, touches, alerts, overshoots, engulf_events = [], [], [], [], []
     since = st["last_run"] or (now - 3600)
 
     for m in cfg["markets"]:
@@ -265,9 +342,14 @@ def analyse(cfg, st, data, now):
             os_t = overshoot_update(cfg, z, m30, since, now)
             if os_t: overshoots.append((zid, os_t))
         check_confirmations(z, data, alerts)
+        check_engulfing_events(cfg, z, data, engulf_events)
 
     kill(st, dead); kill(st, new_dead)
     reapply_rules(st)
+
+    # Synchronisation H1 + M30 (FVG et OB) sur toutes les zones vivantes
+    update_h1_m30_sync([z for z in st["zones"].values() if live(st, z, now)], data)
+
     for z in st["zones"].values():
         d = st["bias"].get(z["sym"], {}).get("dir")
         if d and (z["sym"], z["tf"]) in pcache:
@@ -282,10 +364,11 @@ def analyse(cfg, st, data, now):
         if z.get("state") == "fraîche" or is_recent(z, now) or entered:
             if entered: register_entry(cfg, z, entered, now, touches)
             else: new_ids.append(zid)
+            check_engulfing_events(cfg, z, data, engulf_events)
         else:
             stale_dead[zid] = "déjà touchée avant d'être vue"
     if stale_dead: kill(st, stale_dead)
-    return new_ids, touches, alerts, overshoots
+    return new_ids, touches, alerts, overshoots, engulf_events
 
 # ─── Proximité ───
 PRE_DEFAULTS = {"approach_atr": 1.0, "prealert_gap_min": 30, "prealert_silent": False,
@@ -297,6 +380,7 @@ def proximity(cfg, st, data, now):
     approaches = []
     for z in st["zones"].values():
         if not live(st, z, now): continue
+        if not allow_alert(st, "prealert", z): continue
         ptf = prox_tf(cfg, z["tf"])
         cd = data.get(z["sym"], {}).get(ptf)
         m30 = data.get(z["sym"], {}).get(CONF_TF)
@@ -321,6 +405,7 @@ def proximity(cfg, st, data, now):
 
 def prealert_digest(cfg, st, approaches, now, data=None):
     if not st.get("prealerts", True) or not approaches: return None
+    if not allow_alert(st, "prealert"): return None
     if now - st.get("last_prealert", 0) < pre(cfg, "prealert_gap_min") * 60: return None
     ap = sorted(approaches, key=lambda a: a["pct"])[: pre(cfg, "prealert_max_lines")]
     nm, out, cur = names(cfg), ["⚠️ ATTENTION ! Le prix s'approche d'une zone"], None
@@ -412,7 +497,7 @@ def run(mode="", deriv=None, tg=None, now=None):
     except Exception as e: print("Lecture Telegram impossible :", e); ups = []
     process_updates(tg, cfg, st, ups, now, data)
 
-    new_ids, touches, alerts, overshoots = analyse(cfg, st, data, now)
+    new_ids, touches, alerts, overshoots, engulf_events = analyse(cfg, st, data, now)
     approaches = proximity(cfg, st, data, now)
     out = st["outbox"]
 
@@ -424,14 +509,15 @@ def run(mode="", deriv=None, tg=None, now=None):
         zs = [z for z in st["zones"].values() if live(st, z, now)]
         if not zs: out.append("Aucune zone valide à surveiller pour le moment.")
         else:
-            msg = "📊 Zones actives (SMC v3 — Liquidité + Killzones + IR + MSS)\n\n"
+            msg = "📊 Zones actives (SMC v4 — H1+M30 Sync + Englobantes)\n\n"
             msg += "\n\n".join(bias_line(cfg, st, m["symbol"]) for m in cfg["markets"])
             msg += "\n\n" + by_market(cfg, st, zs)
             out.append(msg)
         for a in approaches: a["z"]["prox_cid"] = a["cid"]
         st["initialized"] = True
     else:
-        zs_new = [st["zones"][i] for i in new_ids if live(st, st["zones"][i], now)]
+        zs_new = [st["zones"][i] for i in new_ids
+                  if live(st, st["zones"][i], now) and allow_alert(st, "new_zone", st["zones"][i])]
         if zs_new: out.append("🆕 Nouvelles zones (SMC)\n\n" + by_market(cfg, st, zs_new))
 
         def quality(z, epoch):
@@ -439,19 +525,28 @@ def run(mode="", deriv=None, tg=None, now=None):
 
         for zid in touches:
             z = st["zones"].get(zid)
-            if z and live(st, z, now):
+            if z and live(st, z, now) and allow_alert(st, "touch", z):
                 q = quality(z, z.get("touch_t") or now)
                 out.append(qitem(cfg, touch_msg(cfg, z, "Le prix est revenu sur la zone.") + "\n" + "\n".join(q["lines"]), [q["level"]]))
+
+        for ev in engulf_events:
+            z = st["zones"].get(ev["zid"])
+            if z and live(st, z, now) and allow_alert(st, "engulfing", z, stage=ev["stage"]):
+                q = quality(z, ev["t"])
+                out.append(qitem(cfg, engulfing_msg(cfg, z, ev) + "\n" + "\n".join(q["lines"]), [q["level"]]))
+
         for zid, os_t in overshoots:
             z = st["zones"].get(zid)
-            if z and live(st, z, now):
+            if z and live(st, z, now) and allow_alert(st, "overshoot", z):
                 q = quality(z, os_t)
                 out.append(qitem(cfg, overshoot_msg(cfg, z, os_t) + "\n" + "\n".join(q["lines"]), [q["level"]]))
+
         if alerts:
             by = {}
             for zid, reason in alerts:
                 z = st["zones"].get(zid)
-                if z and (live(st, z, now) or (z.get("state") == "morte" and "séquence complète validée" in reason)):
+                if not z or not allow_alert(st, "confirm", z): continue
+                if live(st, z, now) or (z.get("state") == "morte" and "séquence complète validée" in reason):
                     by.setdefault(zid, []).append(reason)
             if by:
                 blocks, lv = [], []
@@ -460,6 +555,7 @@ def run(mode="", deriv=None, tg=None, now=None):
                     q = quality(z, now); lv.append(q["level"])
                     blocks.append(f"{names(cfg)[z['sym']]}\n{zone_line(z)}\n" + "\n".join("• " + r for r in rs) + "\n" + "\n".join(q["lines"]))
                 out.append(qitem(cfg, "🎯 CONFIRMATIONS (clôtures)\n\n" + "\n\n".join(blocks), lv))
+
         msg = prealert_digest(cfg, st, approaches, now, data)
         if msg: out.append(msg)
 
