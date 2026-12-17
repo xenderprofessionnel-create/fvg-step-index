@@ -1,0 +1,11 @@
+{
+ "off_markets": [],
+ "off_tfs": [
+  "M30"
+ ],
+ "alerted": {},
+ "last_check": {},
+ "diag": {},
+ "tg_offset": 626503270,
+ "started": true
+}
