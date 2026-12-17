@@ -1,62 +1,32 @@
-name: Bot zones
-
-# Déclenchement : externe (cron-job.org via workflow_dispatch). Volontairement PAS de `schedule` ici.
+name: FVG Bot
 on:
   workflow_dispatch:
-    inputs:
-      mode:
-        description: "Vide = passage normal. Écris reset pour effacer la mémoire du bot."
-        required: false
-        default: ""
-
+  schedule:
+    - cron: "*/5 * * * *"
+concurrency:
+  group: fvg-bot
+  cancel-in-progress: false
 permissions:
   contents: write
-
-# Un seul passage à la fois ; GitHub ne garde qu'UN passage en attente (pas d'empilement infini).
-concurrency:
-  group: bot
-  cancel-in-progress: false
-
 jobs:
   run:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: pip
-
+          python-version: "3.11"
       - run: pip install -r requirements.txt
-
-      - name: Lancer le bot
-        id: run_bot
+      - name: Run bot
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TZ_HOURS: ${{ vars.TZ_HOURS }}
-          MODE: ${{ github.event.inputs.mode }}
-        run: python bot.py "$MODE"
-
-      - name: Sauvegarder la mémoire du bot
-        if: success() || steps.run_bot.outcome == 'success'
+          LOOP_SECONDS: "280"
+        run: python bot.py
+      - name: Save state
         run: |
-          if [ -n "$(git status --porcelain bot_state.json)" ]; then
-            git config user.name "zones-bot"
-            git config user.email "zones-bot@users.noreply.github.com"
-            git add bot_state.json
-            git commit -m "maj bot"
-            pushed=0
-            for i in 1 2 3 4; do
-              if git pull --rebase --autostash && git push; then pushed=1; break; fi
-              sleep 5
-            done
-            if [ "$pushed" != "1" ]; then
-              echo "::error::Échec de la sauvegarde de bot_state.json après 4 tentatives"
-              exit 1
-            fi
-          fi
+          git config user.name "bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add bot_state.json || true
+          git diff --cached --quiet || (git commit -m "state" && git pull --rebase -q && git push)
