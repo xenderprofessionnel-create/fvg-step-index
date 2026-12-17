@@ -13,7 +13,7 @@ from websocket import create_connection
 
 DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_FILE = os.path.join(DIR, "config.json")
-STATE_FILE = os.path.join(DIR, "bot_state.json")
+STATE_FILE = os.path.join(DIR, "fvg_state.json")
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 CHAT = str(os.environ.get("TELEGRAM_CHAT_ID", ""))
 TF_SEC = {"M15": 900, "M30": 1800, "H1": 3600}
@@ -129,6 +129,8 @@ def handle_command(st, text):
                 send(f"❓ Inconnu : {tok}")
         if done:
             send(f"{'✅ Activé' if val else '⛔ Désactivé'} : {', '.join(done)}\n\n" + status_text(st), menu_markup(st))
+    elif cmd == "/diag":
+        send("🩺 Diagnostic\n" + "\n".join(f"{k}: {v}" for k, v in st["diag"].items()) or "rien encore")
     elif cmd == "/aide":
         send("/menu · /status · /on x · /off x\nx = eurusd, or, m15, m30, h1, tout")
 
@@ -209,11 +211,15 @@ def find_fvgs(c, tf):
     return out, forming
 
 
-def first_touch(c, i, lo, hi):
+def touches(c, i, lo, hi):
+    """Indices j>i où la bougie j ENTRE dans la zone (la précédente ne la touchait pas)."""
+    out, prev_in = [], False
     for j in range(i + 1, len(c)):
-        if c[j]["h"] >= lo and c[j]["l"] <= hi:
-            return j
-    return None
+        inn = c[j]["h"] >= lo and c[j]["l"] <= hi
+        if inn and not prev_in:
+            out.append(j)
+        prev_in = inn
+    return out
 
 
 def check(st, name, tf, c, now):
@@ -226,19 +232,17 @@ def check(st, name, tf, c, now):
     digits = MARKETS[name].get("digits", 5)
     alerts = []
     for d, lo, hi, i in fvgs:
-        zid = f"{key}|{c[i]['t']}|{d}"
-        if zid in st["alerted"]:
-            continue
-        j = first_touch(c, i, lo, hi)
-        if j is None:
-            continue
-        st["alerted"][zid] = now
-        # alerte uniquement si le 1er contact est récent (depuis le dernier contrôle)
-        if seeding or c[j]["t"] + sec < prev:
-            continue
-        live = forming and j == n - 1
-        alerts.append((d, lo, hi, c[i]["t"], live, c[-1]["c"]))
+        for j in touches(c, i, lo, hi):
+            if seeding or c[j]["t"] + sec < prev:
+                continue
+            zid = f"{key}|{c[i]['t']}|{d}|{c[j]['t']}"
+            if zid in st["alerted"]:
+                continue
+            st["alerted"][zid] = now
+            live = forming and j == n - 1
+            alerts.append((d, lo, hi, c[i]["t"], live, c[-1]["c"]))
     st["last_check"][key] = now
+    st["diag"][key] = f"{len(fvgs)} FVG, {len(alerts)} alerte(s), prix {c[-1]['c']}"
     return alerts, digits
 
 
@@ -276,8 +280,12 @@ def main():
     loop = int(os.environ.get("LOOP_SECONDS", CFG.get("loop_seconds", 0)))
     every = int(CFG.get("check_every_seconds", 15))
     st = load(STATE_FILE, {})
-    st.setdefault("off_markets", []); st.setdefault("off_tfs", [])
-    st.setdefault("alerted", {}); st.setdefault("last_check", {}); st.setdefault("tg_offset", 0)
+    if not isinstance(st, dict):
+        st = {}
+    for k, default in (("off_markets", []), ("off_tfs", []), ("alerted", {}),
+                       ("last_check", {}), ("diag", {}), ("tg_offset", 0)):
+        if not isinstance(st.get(k), type(default)):
+            st[k] = type(default)()
     if not st.get("started"):
         st["started"] = True
         send("🤖 Bot FVG démarré.\n" + status_text(st), menu_markup(st))
