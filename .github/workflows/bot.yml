@@ -26,14 +26,14 @@ jobs:
         run: python bot.py
       - name: Save state
         run: |
-          cp bot_state.json /tmp/state.json
+          cp fvg_state.json /tmp/state.json
           git config user.name "bot"
           git config user.email "bot@users.noreply.github.com"
           for i in 1 2 3; do
             git fetch origin ${{ github.ref_name }}
             git reset --hard origin/${{ github.ref_name }}
-            cp /tmp/state.json bot_state.json
-            git add bot_state.json
+            cp /tmp/state.json fvg_state.json
+            git add fvg_state.json
             git diff --cached --quiet && exit 0
             git commit -m "state"
             git push && exit 0
